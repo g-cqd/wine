@@ -1848,6 +1848,13 @@ static NSString* WineLocalizedString(unsigned int stringID)
             {
                 unsigned int button = [theEvent buttonNumber], flags = MOUSEEVENTF_ABSOLUTE, data = 0;
                 unsigned long time_ms = [self ticksForEventTime:[theEvent timestamp]];
+
+                if (button >= 5)
+                {
+                    macdrv_send_extra_button_as_key(macdrv_get_window_hwnd(window), button, pressed, time_ms);
+                }
+                else
+                {
                 pt = cgpoint_win_from_mac(pt);
 
                 if (pressed)
@@ -1879,6 +1886,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
                 macdrv_send_mouse_input(macdrv_get_window_hwnd(window), flags, floor(pt.x), floor(pt.y),
                                         data, time_ms, NULL);
+                }
             }
         }
 

@@ -324,6 +324,7 @@ extern bool query_min_max_info(HWND hwnd);
 
 extern void macdrv_send_mouse_input(HWND hwnd, UINT flags, int x, int y,
                                     DWORD mouse_data, unsigned long time, const struct raw_mouse *raw);
+extern void macdrv_send_extra_button_as_key(HWND hwnd, int button, int pressed, unsigned int time);
 extern void macdrv_release_capture(HWND hwnd, const macdrv_event *event);
 
 extern void macdrv_compute_keyboard_layout(struct macdrv_thread_data *thread_data);
