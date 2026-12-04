@@ -1397,13 +1397,15 @@ static void *skip_host_mapping( void *start, size_t size, ptrdiff_t step )
     mach_vm_size_t region_size;
     vm_region_basic_info_data_64_t info;
     mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
-    mach_port_t object;
+    mach_port_t object = MACH_PORT_NULL;
     UINT_PTR align_mask = (step > 0 ? step : -step) - 1;
+    kern_return_t kr;
 
     /* the region may have gone away since the failed attempt */
-    if (mach_vm_region( mach_task_self(), &addr, &region_size, VM_REGION_BASIC_INFO_64,
-                        (vm_region_info_t)&info, &count, &object ) ||
-        addr >= (UINT_PTR)start + size)
+    kr = mach_vm_region( mach_task_self(), &addr, &region_size, VM_REGION_BASIC_INFO_64,
+                         (vm_region_info_t)&info, &count, &object );
+    if (object != MACH_PORT_NULL) mach_port_deallocate( mach_task_self(), object );
+    if (kr || addr >= (UINT_PTR)start + size)
         return (char *)start + step;
 
     TRACE( "skipping host region %p-%p\n", (void *)(UINT_PTR)addr, (void *)(UINT_PTR)(addr + region_size) );
