@@ -842,7 +842,8 @@ static DWORD get_format_channel_mask(const WAVEFORMATEX *fmt)
 {
     const WAVEFORMATEXTENSIBLE *fmtex = (const WAVEFORMATEXTENSIBLE *)fmt;
 
-    if(fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && fmtex->dwChannelMask != 0)
+    if(fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && fmtex->dwChannelMask != 0 &&
+       __builtin_popcount(fmtex->dwChannelMask) == fmt->nChannels)
         return fmtex->dwChannelMask;
 
     return get_channel_mask(fmt->nChannels);
