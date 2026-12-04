@@ -945,7 +945,7 @@ static void macdrv_send_keyboard_input(HWND hwnd, WORD vkey, WORD scan, unsigned
  * Windows has only five mouse buttons. A mouse that reports more (macOS buttons 5 and up) gets
  * them as F13, F14, ... so that a program can bind them like any other key.
  */
-void macdrv_send_extra_button_as_key(HWND hwnd, int button, BOOL pressed, unsigned int time)
+void macdrv_send_extra_button_as_key(HWND hwnd, int button, int pressed, unsigned int time)
 {
     /* the scan codes are the ones the key table above gives kVK_F13 to kVK_F20 */
     static const struct { WORD vkey, scan; } keys[] =

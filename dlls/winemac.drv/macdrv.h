@@ -310,7 +310,7 @@ extern bool query_resize_start(HWND hwnd);
 extern bool query_min_max_info(HWND hwnd);
 
 extern void macdrv_mouse_button(HWND hwnd, const macdrv_event *event);
-extern void macdrv_send_extra_button_as_key(HWND hwnd, int button, BOOL pressed, unsigned int time);
+extern void macdrv_send_extra_button_as_key(HWND hwnd, int button, int pressed, unsigned int time);
 extern void macdrv_mouse_moved(HWND hwnd, const macdrv_event *event);
 extern void macdrv_mouse_moved_raw(HWND hwnd, const macdrv_event *event);
 extern void macdrv_flush_raw_mouse_input(void);
