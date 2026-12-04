@@ -2079,12 +2079,32 @@ static ULONG_PTR get_image_address(void)
  */
 static void load_compatdb(void)
 {
-    char *name;
+    char *name, *image = NULL;
 
-    if (asprintf( &name, "%s/compatdb.so", ntdll_dir ) == -1) return;
-    if (!dlopen( name, RTLD_LOCAL | RTLD_LAZY ))
-        WARN( "error loading compatdb.so: %s\n", dlerror() );
-    free( name );
+    /* the runtime rules for this executable go into WINE_COMPATDB before compatdb.so reads it */
+    if (peb->ProcessParameters && peb->ProcessParameters->ImagePathName.Buffer &&
+        !ntdll_get_unix_file_name( peb->ProcessParameters->ImagePathName.Buffer, &image, FILE_OPEN ))
+    {
+        hub_rules_apply( image );
+        free( image );
+        hub_rules_fixup_main_image( peb->ImageBaseAddress );
+    }
+    if (asprintf( &name, "%s/compatdb.so", ntdll_dir ) != -1)
+    {
+        if (!dlopen( name, RTLD_LOCAL | RTLD_LAZY ))
+            WARN( "error loading compatdb.so: %s\n", dlerror() );
+        free( name );
+    }
+    /* a runtime rule's DLL directory goes ahead of the backend directory compatdb.so chose */
+    if (hub_rules_dll_dir())
+    {
+        char *dir = NULL;
+        if (asprintf( &dir, "%s/%s", dll_dir ? dll_dir : ntdll_dir, hub_rules_dll_dir() ) > 0)
+        {
+            prepend_dll_path( dir );  /* keeps the pointer */
+            fprintf( stderr, "hubrules: DLL directory %s ahead of the backend\n", dir );
+        }
+    }
 }
 
 /***********************************************************************
