@@ -1789,6 +1789,67 @@ static void load_mitigation_options( HANDLE session_key, HANDLE ifeo_key )
 }
 
 
+/***********************************************************************
+ *		set_process_env_var
+ *
+ * Set a variable in the environment block of the process parameters, and in
+ * the WoW64 copy when there is one, before any PE code has read them. value
+ * is UTF-8; NULL removes the variable.
+ */
+void set_process_env_var( const char *name, const char *value )
+{
+    RTL_USER_PROCESS_PARAMETERS *params = peb->ProcessParameters;
+    SIZE_T pos, size, alloc;
+    WCHAR *env, *valueW = NULL, *block = NULL;
+    DWORD len;
+
+    if (!params || !params->Environment) return;
+    pos = params->EnvironmentSize / sizeof(WCHAR);
+    while (pos > 1 && !params->Environment[pos - 1] && !params->Environment[pos - 2]) pos--;  /* drop the final NUL */
+    size = pos + 256;
+    if (!(env = malloc( size * sizeof(WCHAR) ))) return;
+    memcpy( env, params->Environment, pos * sizeof(WCHAR) );
+    if (value)
+    {
+        len = strlen( value );
+        if (!(valueW = malloc( (len + 1) * sizeof(WCHAR) ))) goto done;
+        valueW[ntdll_umbstowcs( value, len, valueW, len )] = 0;
+    }
+    append_envW( &env, &pos, &size, name, valueW );
+    if (!env) goto done;
+    if (pos + 1 > size)
+    {
+        WCHAR *tmp = realloc( env, (pos + 1) * sizeof(WCHAR) );
+        if (!tmp) goto done;
+        env = tmp;
+    }
+    env[pos++] = 0;
+
+    alloc = pos * sizeof(WCHAR);
+    if (!NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&block, 0, &alloc, MEM_COMMIT, PAGE_READWRITE ))
+    {
+        memcpy( block, env, pos * sizeof(WCHAR) );
+        params->Environment = block;
+        params->EnvironmentSize = pos * sizeof(WCHAR);
+    }
+    if (wow_peb && wow_peb->ProcessParameters)
+    {
+        RTL_USER_PROCESS_PARAMETERS32 *params32 = ULongToPtr( wow_peb->ProcessParameters );
+        void *block32 = NULL;
+        alloc = pos * sizeof(WCHAR);
+        if (!NtAllocateVirtualMemory( NtCurrentProcess(), &block32, get_zero_bits_64(), &alloc, MEM_COMMIT, PAGE_READWRITE ))
+        {
+            memcpy( block32, env, pos * sizeof(WCHAR) );
+            params32->Environment = PtrToUlong( block32 );
+            params32->EnvironmentSize = pos * sizeof(WCHAR);
+        }
+    }
+
+done:
+    free( valueW );
+    free( env );
+}
+
 /*************************************************************************
  *		load_global_options
  */
