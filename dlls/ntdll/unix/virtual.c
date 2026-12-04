@@ -4870,11 +4870,14 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
     vprot = get_host_page_vprot( page );
 
 #if defined(__APPLE__) && defined(__x86_64__)
-    /* Rosetta on Apple Silicon misreports certain write faults as read faults. */
+    /* Rosetta on Apple Silicon misreports certain write faults as read faults.
+     * Propagate the corrected fault type into rec->ExceptionInformation[0] so
+     * user-mode VEH write-watch handlers also see EXCEPTION_WRITE_FAULT. */
     if (err == EXCEPTION_READ_FAULT && (get_unix_prot( vprot ) & PROT_READ))
     {
         WARN( "treating read fault in a readable page as a write fault, addr %p\n", addr );
         err = EXCEPTION_WRITE_FAULT;
+        rec->ExceptionInformation[0] = EXCEPTION_WRITE_FAULT;
     }
 #endif
 
