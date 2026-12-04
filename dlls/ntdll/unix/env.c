@@ -1837,7 +1837,7 @@ void set_process_env_var( const char *name, const char *value )
         RTL_USER_PROCESS_PARAMETERS32 *params32 = ULongToPtr( wow_peb->ProcessParameters );
         void *block32 = NULL;
         alloc = pos * sizeof(WCHAR);
-        if (!NtAllocateVirtualMemory( NtCurrentProcess(), &block32, get_zero_bits_64(), &alloc, MEM_COMMIT, PAGE_READWRITE ))
+        if (!NtAllocateVirtualMemory( NtCurrentProcess(), &block32, 0x7fffffff, &alloc, MEM_COMMIT, PAGE_READWRITE ))
         {
             memcpy( block32, env, pos * sizeof(WCHAR) );
             params32->Environment = PtrToUlong( block32 );
@@ -1899,7 +1899,7 @@ static void *build_wow64_parameters( const RTL_USER_PROCESS_PARAMETERS *params )
                    + ((params->RuntimeInfo.MaximumLength + 1) & ~1)
                    + params->EnvironmentSize);
 
-    status = NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&wow64_params, limit_2g - 1, &size,
+    status = NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&wow64_params, 0x7fffffff, &size,
                                       MEM_COMMIT, PAGE_READWRITE );
     assert( !status );
 
