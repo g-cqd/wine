@@ -565,6 +565,20 @@ static NSString* WineLocalizedString(unsigned int stringID)
         rect->origin.y = NSMaxY([[NSScreen screens][0] frame]) - NSMaxY(*rect);
     }
 
+    /* The window, if any, whose content is scaled in a native full-screen
+       space on the active space: cursor positions Win32 sets or reads are in
+       its coordinates. */
+    - (WineWindow*) scaledFullScreenWindow
+    {
+        for (NSWindow* window in [NSApp windows])
+        {
+            if ([window isKindOfClass:[WineWindow class]] && [(WineWindow*)window isScaledInFullScreen] &&
+                [window isVisible] && [window isOnActiveSpace])
+                return (WineWindow*)window;
+        }
+        return nil;
+    }
+
     - (WineWindow*) frontWineWindow
     {
         NSNumber* windowNumber;
@@ -719,8 +733,23 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
         if (!active) return;
 
-        /* AppKit owns the options of a window in native fullscreen. */
-        if (current & NSApplicationPresentationFullScreen) return;
+        /* In a native full-screen space AppKit sets the options; for the space we entered for a Win32
+           program, keep the Dock and the menu bar hidden rather than auto-hidden: probed on macOS 27,
+           with the auto-hide options AppKit proposes the Dock comes on screen when the cursor pushes the
+           bottom edge, and with HideDock | HideMenuBar it doesn't. */
+        if (current & NSApplicationPresentationFullScreen)
+        {
+            WineWindow* key = (WineWindow*)[NSApp keyWindow];
+
+            if ([key isKindOfClass:[WineWindow class]] && [key isInAutoFullScreen])
+            {
+                options = (current & ~(NSApplicationPresentationAutoHideDock | NSApplicationPresentationAutoHideMenuBar)) |
+                          NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
+                if (options != current)
+                    [NSApp setPresentationOptions:options];
+            }
+            return;
+        }
 
         /* -miniaturize: only starts a minimize: the window stays visible and
            not miniaturized until the window manager has answered and AppKit
@@ -1201,19 +1230,62 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
     - (void) hideCursor
     {
-        if (!clientWantsCursorHidden)
-        {
-            clientWantsCursorHidden = TRUE;
-            [self updateCursor:TRUE];
-        }
+        /* Another process may have replaced the native cursor since the last request. */
+        clientWantsCursorHidden = TRUE;
+        [self updateCursor:TRUE];
+        [self updateImplicitCursorClip];
     }
 
     - (void) unhideCursor
     {
-        if (clientWantsCursorHidden)
+        clientWantsCursorHidden = FALSE;
+        [self updateCursor:FALSE];
+        [self updateImplicitCursorClip];
+    }
+
+    /* ClipCursor from the program: an empty clip hands the cursor back to the implicit one, if any. */
+    - (BOOL) clipCursorForWin32:(BOOL)clipping rect:(CGRect)rect
+    {
+        BOOL ret = TRUE;
+
+        win32ClipsCursor = clipping;
+        if (clipping)
         {
-            clientWantsCursorHidden = FALSE;
-            [self updateCursor:FALSE];
+            implicitCursorClip = FALSE;
+            return [self startClippingCursor:rect];
+        }
+        if (!implicitCursorClip)
+            ret = [self stopClippingCursor];
+        [self updateImplicitCursorClip];
+        return ret;
+    }
+
+    /* A full-screen Windows game typically hides the cursor and reads relative
+       motion without clipping it: on Windows the invisible cursor reaching a
+       screen edge does nothing.  In a macOS full-screen space it reveals the
+       Dock or the menu bar, which then take the clicks.  While the program
+       hides the cursor, its key window is in the space we entered for it and
+       the app is active, keep the cursor inside the window, just short of its
+       edges.  Motion pinned at the boundary still arrives as relative moves.
+       A ClipCursor from the program takes precedence. */
+    - (void) updateImplicitCursorClip
+    {
+        WineWindow* key = (WineWindow*)[NSApp keyWindow];
+        BOOL want = clientWantsCursorHidden && [NSApp isActive] && !win32ClipsCursor &&
+                    [key isKindOfClass:[WineWindow class]] && [key isInAutoFullScreen];
+
+        if (want)
+        {
+            NSRect frame = NSInsetRect([key frame], 2, 2);
+
+            [self flipRect:&frame];
+            implicitCursorClip = [self startClippingCursor:NSRectToCGRect(frame)];
+        }
+        else if (implicitCursorClip)
+        {
+            implicitCursorClip = FALSE;
+            if (!win32ClipsCursor)
+                [self stopClippingCursor];
         }
     }
 
@@ -1699,6 +1771,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
             {
                 if (self.clippingCursor)
                     [clipCursorHandler clipCursorLocation:&point];
+                point = [targetWindow winePointFromScreenPoint:point];
                 point = cgpoint_win_from_mac(point);
                 x = floor(point.x);
                 y = floor(point.y);
@@ -1709,7 +1782,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
             }
             else
             {
-                double scale = retina_on ? 2 : 1;
+                double scale = (retina_on ? 2 : 1) * [targetWindow wineUnitsPerScreenUnit];
 
                 /* Add event delta to accumulated delta error */
                 /* deltaY is already flipped */
@@ -1855,6 +1928,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
                 }
                 else
                 {
+                pt = [window winePointFromScreenPoint:pt];
                 pt = cgpoint_win_from_mac(pt);
 
                 if (pressed)
@@ -1959,6 +2033,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
                 double x, y;
                 BOOL continuous = FALSE;
 
+                pt = [window winePointFromScreenPoint:pt];
                 pt = cgpoint_win_from_mac(pt);
 
                 if (CGEventGetIntegerValueField(cgevent, kCGScrollWheelEventIsContinuous))
@@ -2622,8 +2697,24 @@ static NSString* WineLocalizedString(unsigned int stringID)
            inactive, moves only arrive from inside Wine windows, so
            lastTargetWindow can be stale; look up the window under the
            pointer instead.  Force the cursor only over a Wine window, and
-           elsewhere, such as over the Dock, put the arrow back. */
-        lastTargetWindow = [self wineWindowUnderPoint:[NSEvent mouseLocation]];
+           elsewhere, such as over the Dock, put the arrow back.  A
+           stationary pointer produces no mouse event, so also tell Wine
+           where the pointer is now. */
+        NSPoint mouseLocation = [NSEvent mouseLocation];
+        lastTargetWindow = [self wineWindowUnderPoint:mouseLocation];
+        if (lastTargetWindow)
+        {
+            CGPoint point = NSPointToCGPoint([self flippedMouseLocation:mouseLocation]);
+            if (self.clippingCursor)
+                [clipCursorHandler clipCursorLocation:&point];
+            point = cgpoint_win_from_mac(point);
+            macdrv_event* event = macdrv_create_event(MOUSE_MOVED_ABSOLUTE, lastTargetWindow);
+            event->mouse_moved.x = floor(point.x);
+            event->mouse_moved.y = floor(point.y);
+            event->mouse_moved.time_ms = [self ticksForEventTime:[[NSProcessInfo processInfo] systemUptime]];
+            [lastTargetWindow.queue postEvent:event];
+            macdrv_release_event(event);
+        }
         [self updateCursor:lastTargetWindow != nil];
         [self updateCursorLocationAssistance];
     }
@@ -2654,6 +2745,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
         /* The user's display modes belong to the application that is active
            now.  applicationDidBecomeActive: sets ours again. */
         [self releaseCapturedDisplays];
+        [self updateImplicitCursorClip];
 
         if (!temporarilyIgnoreResignEventsForDialog)
             [self reportAppDeactivated];
@@ -2947,9 +3039,16 @@ int macdrv_get_cursor_position(CGPoint *pos)
     __block int ret = FALSE;
 
     OnMainThread(^{
+        WineApplicationController* controller = [WineApplicationController sharedController];
+        WineWindow* window = [controller scaledFullScreenWindow];
         NSPoint location = [NSEvent mouseLocation];
-        location = [[WineApplicationController sharedController] flippedMouseLocation:location];
-        *pos = cgpoint_win_from_mac(NSPointToCGPoint(location));
+        CGPoint point;
+
+        location = [controller flippedMouseLocation:location];
+        point = NSPointToCGPoint(location);
+        if (window)
+            point = [window winePointFromScreenPoint:point];
+        *pos = cgpoint_win_from_mac(point);
         ret = TRUE;
     });
 
@@ -2967,7 +3066,13 @@ int macdrv_set_cursor_position(CGPoint pos)
     __block int ret = 0;
 
     OnMainThread(^{
-        ret = [[WineApplicationController sharedController] setCursorPosition:cgpoint_mac_from_win(pos)];
+        WineApplicationController* controller = [WineApplicationController sharedController];
+        WineWindow* window = [controller scaledFullScreenWindow];
+        CGPoint point = cgpoint_mac_from_win(pos);
+
+        if (window)
+            point = [window screenPointFromWinePoint:point];
+        ret = [controller setCursorPosition:point];
     });
 
     return ret;
@@ -2991,9 +3096,18 @@ int macdrv_clip_cursor(CGRect r)
 
         if (!CGRectIsInfinite(rect))
         {
+            WineWindow* window = [controller scaledFullScreenWindow];
             CGFloat left, top, right, bottom;
 
             rect = cgrect_mac_from_win(rect);
+
+            /* Clip to where the content shows on screen. */
+            if (window)
+            {
+                CGPoint min = [window screenPointFromWinePoint:rect.origin];
+                CGPoint max = [window screenPointFromWinePoint:CGPointMake(CGRectGetMaxX(rect), CGRectGetMaxY(rect))];
+                rect = CGRectMake(min.x, min.y, max.x - min.x, max.y - min.y);
+            }
 
             /* In retina mode an odd pixel edge becomes a half-point edge, and a
                confinement rect takes effect rounded outward to whole points,
@@ -3035,10 +3149,7 @@ int macdrv_clip_cursor(CGRect r)
             }
         }
 
-        if (clipping)
-            ret = [controller startClippingCursor:rect];
-        else
-            ret = [controller stopClippingCursor];
+        ret = [controller clipCursorForWin32:clipping rect:rect];
     });
 
     return ret;

@@ -59,6 +59,7 @@
 # include <libprocstat.h>
 #endif
 #include <unistd.h>
+#include <time.h>
 #include <dlfcn.h>
 #ifdef HAVE_VALGRIND_VALGRIND_H
 # include <valgrind/valgrind.h>
@@ -1256,6 +1257,11 @@ static int get_unix_prot( BYTE vprot )
             prot &= (vprot & VPROT_EXECMODE) ? ~PROT_WRITE : ~PROT_EXEC;
 #endif
     }
+#if defined(__APPLE__) && defined(__aarch64__)
+    /* macOS arm64 refuses writable+executable memory outside MAP_JIT: map W|X pages writable and let
+     * virtual_handle_fault switch them to executable on demand (see there for the policy) */
+    if ((prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC)) prot &= ~PROT_EXEC;
+#endif
     if (!prot) prot = PROT_NONE;
     return prot;
 }
@@ -1701,6 +1707,9 @@ static void unregister_view( struct file_view *view )
 }
 
 
+static void wx_forget( void *base, size_t size );  /* WINE_RWX_WX_EMULATION, see below */
+static void wx_open_for_kernel( char *page, BYTE vprot );
+
 /***********************************************************************
  *           delete_view
  *
@@ -1712,6 +1721,7 @@ static void delete_view( struct file_view *view ) /* [in] View */
     if (is_jit_view( view )) jit_view_count--;
 #endif
     if (!(view->protect & VPROT_SYSTEM)) unmap_area( view->base, view->size );
+    wx_forget( view->base, view->size );
     reset_page_vprot( view->base, view->size );
     if (view->protect & VPROT_ARM64EC) clear_arm64ec_range( view->base, view->size );
     unregister_view( view );
@@ -1843,6 +1853,356 @@ static NTSTATUS get_vprot_flags( DWORD protect, unsigned int *vprot, BOOL image 
     if (protect & PAGE_GUARD) *vprot |= VPROT_GUARD;
     return STATUS_SUCCESS;
 }
+
+
+#if defined(__APPLE__) && defined(__x86_64__)
+static int is_apple_silicon(void);
+
+/* WINE_RWX_WX_EMULATION=1 (default off): W^X emulation for private PAGE_EXECUTE_READWRITE pages.
+ *
+ * Rosetta translates guest code lazily, a run of instructions at a time. When the guest writes the
+ * bytes of an instruction that lies right ahead of the instruction pointer (inside the translated
+ * run) Rosetta may resume at a stale instruction boundary, so execution continues in the middle of
+ * the instruction that was just built. Seen in NFS (2015): a private RWX page at 0x1B30000 builds a
+ * CPUID instruction with two successive stores (mov word [rip+9],0xF090; xor word [rip+0],0x529F;
+ * 0xF090 ^ 0x529F = 0xA20F, i.e. "0F A2") and falls into it; Rosetta resumes at the second byte and
+ * the process dies with a write access violation to the operand of the decoded "a2" opcode.
+ * Reproducer: the same stub in a freestanding program fails 100% of the time, with and without Wine.
+ *
+ * With the switch on, a private committed page whose Windows protection is RWX is mapped R+X on the
+ * host. A store faults; the handler opens the page for exactly one instruction (the trap flag is
+ * set), and the single-step trap closes it again, so Rosetta sees every store as a separate event
+ * and retranslates before the next instruction. Pages written by Wine itself (a fault inside host
+ * code), pages that fault too often (data mixed with code) and every fault while the trap-flag
+ * emulation is active are released: the page stays writable until its protection changes or it is
+ * freed, which is the behaviour without the switch. Image sections and file views are never touched.
+ *
+ * Since patch 0010: a page that has seen a store from code on or next to it (self-modifying code) is never given up as
+ * busy (WINE_RWX_WX_NEAR_LIMIT), faults under the trap-flag emulation are emulated like any other (the step trap closes
+ * the page, WINE_RWX_WX_TF_RELEASE=1 restores the old release), a released page is evaluated again after any protection
+ * change or decommit, and WINE_RWX_WX_LOG=<hexstart>-<hexend>|all logs what happens to the pages in the window. */
+#define WX_RELEASED_MAX   16
+#define WX_HOT_MAX        8
+/* A store costs about 70 us while a page is protected, so one second allows at most ~14000 of them. Filling a
+ * whole page with 8-byte stores takes 512 (one NFS16 stub page is filled that way, and a page that is released
+ * early defeats the emulation): only a page that is written thousands of times within a second counts as busy. */
+#define WX_HOT_LIMIT      4096        /* default: this many faults on one page ... */
+#define WX_HOT_WINDOW_NS  1000000000ULL /* ... within this time release the page (WINE_RWX_WX_HOT_LIMIT, 0 = never) */
+/* A store whose instruction pointer is on the stored-to page or next to it is the very pattern the emulation exists for
+ * (code patching its own instruction stream): the NFS16 stub runs thousands of times and its two stores per run must
+ * never be given up on (wine-0009 released the stub page as busy after ~2000 runs and the next run crashed). A page
+ * that has seen such a store is therefore never released for being busy (WINE_RWX_WX_NEAR_LIMIT=<stores per second>
+ * sets a limit, default 0 = never: slow is better than a crash); stores from code elsewhere (heap, JIT buffers,
+ * data) use the busy-page limit above. */
+#define WX_NEAR_LIMIT     0
+
+static struct { char *page; BYTE vprot; } wx_released[WX_RELEASED_MAX];
+static struct { char *page; unsigned int count, near_count; unsigned long long start; BOOL smc; } wx_hot[WX_HOT_MAX];
+static struct { unsigned int guest, host, carrier, hot, steps; } wx_stats;
+static int wx_mode = -1, wx_announced;
+static ULONG_PTR wx_log_lo, wx_log_hi;   /* WINE_RWX_WX_LOG window, see wx_logged() */
+static unsigned int wx_log_lines, wx_slot_next;
+static const char *wx_why = "other";      /* the path that is about to recompute host protections (for the log) */
+static unsigned int wx_hot_limit = WX_HOT_LIMIT, wx_near_limit = WX_NEAR_LIMIT, wx_released_next;
+static int wx_release_in_carrier;  /* WINE_RWX_WX_TF_RELEASE=1: the 0008/0009 behaviour, give a page up for good when it faults under the trap-flag emulation */
+
+static BOOL wx_emulation(void)
+{
+    if (wx_mode < 0)
+    {
+        const char *e = getenv( "WINE_RWX_WX_EMULATION" ), *l = getenv( "WINE_RWX_WX_HOT_LIMIT" ), *nl = getenv( "WINE_RWX_WX_NEAR_LIMIT" ), *tr = getenv( "WINE_RWX_WX_TF_RELEASE" );
+        const char *g = getenv( "WINE_RWX_WX_LOG" );
+        wx_mode = (e && e[0] == '1' && !e[1] && is_apple_silicon()) ? 1 : 0;
+        if (l) { wx_hot_limit = strtoul( l, NULL, 10 ); if (!wx_hot_limit) wx_near_limit = 0; }
+        if (nl) wx_near_limit = strtoul( nl, NULL, 10 );
+        wx_release_in_carrier = tr && tr[0] == '1';
+        if (g && wx_mode)
+        {
+            char *end;
+            if (!strcmp( g, "all" )) { wx_log_lo = 0; wx_log_hi = ~(ULONG_PTR)0; }
+            else
+            {
+                wx_log_lo = strtoull( g, &end, 16 );
+                if (*end == '-') wx_log_hi = strtoull( end + 1, NULL, 16 );
+                if (wx_log_hi <= wx_log_lo) wx_log_hi = 0;
+            }
+        }
+    }
+    return wx_mode;
+}
+
+/* WINE_RWX_WX_LOG=<hexstart>-<hexend> | all: one stderr line per state change of a page in the window (at most
+ * WX_LOG_MAX lines per process): when the emulation takes over a page (and through which path), why an RWX page
+ * is left alone, why a page is released, and the first stores with their instruction pointer. */
+#define WX_LOG_MAX 200
+#define WX_PAGES_MAX 32
+static struct { char *page; unsigned int stores; int state; } wx_pages[WX_PAGES_MAX];  /* state: 1 protected, 2 released, 3 skipped */
+
+static BOOL wx_logged( char *page )
+{
+    return wx_log_hi && wx_log_lines < WX_LOG_MAX && (ULONG_PTR)page >= wx_log_lo && (ULONG_PTR)page < wx_log_hi;
+}
+
+static void wx_logf( const char *fmt, ... ) __attribute__((format(printf, 1, 2)));
+static void wx_logf( const char *fmt, ... )
+{
+    char buf[200];
+    va_list ap;
+    int len;
+
+    wx_log_lines++;
+    va_start( ap, fmt );
+    len = vsnprintf( buf, sizeof(buf), fmt, ap );
+    va_end( ap );
+    if (len > 0) write( 2, buf, len < (int)sizeof(buf) ? len : (int)sizeof(buf) - 1 );
+}
+
+static int wx_slot( char *page, BOOL create )
+{
+    unsigned int i;
+    int free_slot = -1;
+
+    for (i = 0; i < WX_PAGES_MAX; i++)
+    {
+        if (wx_pages[i].page == page) return i;
+        if (!wx_pages[i].page && free_slot < 0) free_slot = i;
+    }
+    if (!create) return -1;
+    if (free_slot < 0) free_slot = wx_slot_next++ % WX_PAGES_MAX;  /* recycle */
+    wx_pages[free_slot].page = page;
+    wx_pages[free_slot].stores = 0;
+    wx_pages[free_slot].state = 0;
+    return free_slot;
+}
+
+/* NULL when the page is emulated, otherwise why not (NULL-terminated names, "n/a" = not an RWX page) */
+static const char *wx_check( char *page, BYTE vprot )
+{
+    const BYTE need = VPROT_COMMITTED | VPROT_READ | VPROT_WRITE | VPROT_EXEC;
+    struct file_view *view;
+    unsigned int i;
+
+    if (!wx_emulation()) return "off";
+    for (i = 0; i < WX_RELEASED_MAX; i++)
+    {
+        if (wx_released[i].page != page || wx_released[i].vprot == vprot) continue;
+        wx_released[i].page = NULL;  /* the protection changed since (also to a non-RWX one): evaluate again from scratch */
+        if (wx_logged( page )) wx_logf( "wine-rwx: page %p released state dropped after a protection change\n", page );
+    }
+    for (i = 0; i < WX_HOT_MAX; i++)
+        if (wx_hot[i].page == page && (vprot & need) != need) wx_hot[i].page = NULL;
+    if ((vprot & need) != need) return "n/a";
+    if (vprot & (VPROT_GUARD | VPROT_WRITEWATCH | VPROT_WRITECOPY)) return "flags";
+    if (!(view = find_view( page, 0 ))) return "noview";
+    if (!is_view_valloc( view )) return "notvalloc";
+    if (view->protect & (VPROT_SYSTEM | VPROT_PLACEHOLDER)) return "system";
+    for (i = 0; i < WX_RELEASED_MAX; i++)
+    {
+        if (wx_released[i].page != page) continue;
+        if (wx_released[i].vprot == vprot) return "released";
+    }
+    return NULL;
+}
+
+static BOOL wx_eligible( char *page, BYTE vprot )
+{
+    if (wx_check( page, vprot )) return FALSE;
+    if (!wx_announced)
+    {
+        char buf[96];
+        int len = snprintf( buf, sizeof(buf), "wine-rwx: active pid=%u first page %p\n", (unsigned int)getpid(), page );
+        wx_announced = 1;
+        write( 2, buf, len );
+    }
+    return TRUE;
+}
+
+/* called whenever a page's host protection is (re)computed: log the transitions of pages in the log window */
+static void wx_note( char *page, BYTE vprot )
+{
+    const char *no;
+    int slot, state;
+
+    if (!wx_logged( page )) return;
+    no = wx_check( page, vprot );
+    if (no && !strcmp( no, "n/a" )) { if ((slot = wx_slot( page, FALSE )) >= 0) wx_pages[slot].state = 0; return; }
+    state = no ? (!strcmp( no, "released" ) ? 2 : 3) : 1;
+    slot = wx_slot( page, TRUE );
+    if (wx_pages[slot].state == state) return;
+    wx_pages[slot].state = state;
+    if (!no) wx_logf( "wine-rwx: page %p protect(reason=%s) vprot=%#x\n", page, wx_why, vprot );
+    else wx_logf( "wine-rwx: page %p skipped(reason=%s) vprot=%#x via=%s\n", page, no, vprot, wx_why );
+}
+
+static int wx_unix_prot( char *page, BYTE vprot )
+{
+    int prot = get_unix_prot( vprot );
+    if (wx_mode) wx_note( page, vprot );
+    if (wx_eligible( page, vprot )) prot &= ~PROT_WRITE;
+    return prot;
+}
+
+static void wx_release( char *page, BYTE vprot, const char *reason )
+{
+    if (wx_logged( page ))
+    {
+        int slot = wx_slot( page, TRUE );
+        wx_pages[slot].state = 2;
+        wx_logf( "wine-rwx: page %p release(reason=%s) stores=%u\n", page, reason, wx_pages[slot].stores );
+    }
+    wx_released[wx_released_next % WX_RELEASED_MAX].page = page;
+    wx_released[wx_released_next % WX_RELEASED_MAX].vprot = vprot;
+    wx_released_next++;
+    mprotect( page, host_page_size, PROT_READ | PROT_WRITE | PROT_EXEC );
+}
+
+/* a read()/recvmsg()/server reply is about to write into the page: the kernel reports EFAULT instead of
+ * faulting, so the page is released (kept writable) like a page written from host code */
+static void wx_open_for_kernel( char *page, BYTE vprot )
+{
+    if (wx_mode > 0 && wx_eligible( page, vprot ))
+    {
+        wx_stats.host++;
+        wx_release( page, vprot, "host-kernel" );
+    }
+}
+
+static void wx_forget( void *base, size_t size )
+{
+    unsigned int i;
+    if (wx_mode <= 0) return;
+    for (i = 0; i < WX_RELEASED_MAX; i++)
+        if ((char *)wx_released[i].page >= (char *)base && (char *)wx_released[i].page < (char *)base + size)
+            wx_released[i].page = NULL;
+    for (i = 0; i < WX_HOT_MAX; i++)
+        if ((char *)wx_hot[i].page >= (char *)base && (char *)wx_hot[i].page < (char *)base + size)
+            wx_hot[i].page = NULL;
+}
+
+static BOOL wx_page_is_hot( char *page, BOOL near_store, const char **reason )
+{
+    struct timespec ts;
+    unsigned long long now;
+    unsigned int i, slot = 0;
+
+    clock_gettime( CLOCK_MONOTONIC, &ts );
+    now = ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+    for (i = 0; i < WX_HOT_MAX; i++)
+    {
+        if (wx_hot[i].page == page) { slot = i; goto found; }
+        if (!wx_hot[i].page || wx_hot[i].start < wx_hot[slot].start) slot = i;
+    }
+    wx_hot[slot].page = page;
+    wx_hot[slot].count = wx_hot[slot].near_count = 0;
+    wx_hot[slot].smc = FALSE;
+    wx_hot[slot].start = now;
+found:
+    if (now - wx_hot[slot].start > WX_HOT_WINDOW_NS) { wx_hot[slot].count = wx_hot[slot].near_count = 0; wx_hot[slot].start = now; }
+    if (near_store) wx_hot[slot].smc = TRUE;   /* code that stores into its own page: sticky for as long as the page is tracked */
+    if (near_store) wx_hot[slot].near_count++; else wx_hot[slot].count++;
+    if (wx_hot[slot].smc)
+    {
+        *reason = "hot-smc";
+        return wx_near_limit && wx_hot[slot].count + wx_hot[slot].near_count > wx_near_limit;
+    }
+    *reason = "hot";
+    return wx_hot_limit && wx_hot[slot].count > wx_hot_limit;
+}
+
+/* called from the SIGSEGV handler for every page fault before anything else sees it;
+ * returns TRUE if the fault was a store to an emulated W^X page and has been dealt with */
+BOOL virtual_wx_fault( void *addr, void *rip, BOOL in_syscall, BOOL carrier, BOOL *step )
+{
+    char *page = ROUND_ADDR( addr, host_page_mask );
+    BOOL handled = FALSE;
+    const char *why;
+    BYTE vprot;
+
+    *step = FALSE;
+    if (!wx_emulation()) return FALSE;
+    mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
+    vprot = get_host_page_vprot( page );
+    if (wx_eligible( page, vprot ))
+    {
+        if (in_syscall) { wx_stats.host++; wx_release( page, vprot, "host" ); }
+        else if (carrier && wx_release_in_carrier) { wx_stats.carrier++; wx_release( page, vprot, "tf" ); }
+        else if (wx_page_is_hot( page, (char *)rip >= page - host_page_size && (char *)rip < page + 2 * host_page_size, &why ))
+        {
+            wx_stats.hot++;
+            wx_release( page, vprot, why );
+        }
+        else
+        {
+            wx_stats.guest++;
+            if (wx_logged( page ))
+            {
+                int slot = wx_slot( page, TRUE );
+                if (++wx_pages[slot].stores <= 5) wx_logf( "wine-rwx: page %p store #%u rip=%p tid=%#x\n", page, wx_pages[slot].stores, rip, HandleToULong( NtCurrentTeb()->ClientId.UniqueThread ) );
+            }
+            get_thread_data()->wx_page = page;
+            mprotect( page, host_page_size, PROT_READ | PROT_WRITE | PROT_EXEC );
+            *step = TRUE;
+        }
+        handled = TRUE;
+    }
+    mutex_unlock( &virtual_mutex );
+    return handled;
+}
+
+/* a second page fault while a page is open for one store: the instruction touches two protected pages (a
+ * store that straddles a page boundary, a string instruction, a vector store) and could never complete with one
+ * page open at a time, it would fault between the two pages forever. Release the open page for good (counted
+ * with the busy pages), the new fault is then handled on its own. A fault on the same page just closes it. */
+void virtual_wx_cross( void *addr )
+{
+    struct thread_data *td = get_thread_data();
+    char *page = td->wx_page;
+
+    if (!page) return;
+    if (page == ROUND_ADDR( addr, host_page_mask ))
+    {
+        virtual_wx_step();
+        return;
+    }
+    td->wx_page = NULL;
+    mutex_lock( &virtual_mutex );
+    wx_stats.hot++;
+    wx_release( page, get_host_page_vprot( page ), "cross" );
+    mutex_unlock( &virtual_mutex );
+}
+
+/* the single-step trap after the store: close the page again */
+void virtual_wx_step(void)
+{
+    struct thread_data *td = get_thread_data();
+    char *page = td->wx_page;
+
+    if (!page) return;
+    td->wx_page = NULL;
+    mutex_lock( &virtual_mutex );
+    wx_stats.steps++;
+    mprotect( page, host_page_size, wx_unix_prot( page, get_host_page_vprot( page )) );
+    mutex_unlock( &virtual_mutex );
+}
+
+static void __attribute__((destructor)) wx_report(void)
+{
+    char buf[160];
+    int len;
+
+    if (wx_mode <= 0 || !(wx_stats.guest | wx_stats.host | wx_stats.carrier | wx_stats.hot)) return;
+    len = snprintf( buf, sizeof(buf), "wine-rwx: pid=%u stores=%u released(host=%u carrier=%u hot=%u)\n",
+                    (unsigned int)getpid(),
+                    wx_stats.guest, wx_stats.host, wx_stats.carrier, wx_stats.hot );
+    write( 2, buf, len );
+}
+#else
+static inline BOOL wx_emulation(void) { return FALSE; }
+static const char *wx_why __attribute__((unused));
+static inline int wx_unix_prot( char *page, BYTE vprot ) { return get_unix_prot( vprot ); }
+static void wx_forget( void *base, size_t size ) { }
+static void wx_open_for_kernel( char *page, BYTE vprot ) { }
+#endif
 
 
 /***********************************************************************
@@ -2047,11 +2407,11 @@ static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
 #endif
 
     vprot = get_host_page_vprot( addr );
-    prot = get_unix_prot( (vprot & ~clear) | set );
+    prot = wx_unix_prot( addr, (vprot & ~clear) | set );
     for (count = i = 1; i < size / host_page_size; i++, count++)
     {
         vprot = get_host_page_vprot( addr + count * host_page_size );
-        next = get_unix_prot( (vprot & ~clear) | set );
+        next = wx_unix_prot( addr + count * host_page_size, (vprot & ~clear) | set );
         if (next == prot) continue;
         if (mprotect_exec( addr, count * host_page_size, prot )) return -1;
         addr += count * host_page_size;
@@ -2614,6 +2974,7 @@ static NTSTATUS decommit_pages( struct file_view *view, char *base, size_t size 
 
     if (host_start < host_end) anon_mmap_fixed( host_start, host_end - host_start, PROT_NONE, 0 );
     reset_page_vprot( base, size );
+    wx_forget( base, size );  /* WINE_RWX_WX_EMULATION: a recommit starts from scratch */
     if (host_start < host_end) kernel_writewatch_register_range( view, host_start, host_end - host_start );
     return STATUS_SUCCESS;
 }
@@ -4278,6 +4639,8 @@ static void randomize_address_space(void)
 }
 
 
+static volatile int trace_teb_ready;  /* patch 0007: the TEB can be read for tid/pid in wine-trace lines */
+
 /***********************************************************************
  *           virtual_recheck_large_address_space
  *
@@ -4392,6 +4755,7 @@ void virtual_alloc_first_teb(void)
 
     if (arm64ec_view) peb->EcCodeBitMap = arm64ec_view->base;
     init_teb( data, ptr );
+    trace_teb_ready = 1;
     VIRTUAL_DEBUG_DUMP_VIEW( view );
 }
 
@@ -4830,6 +5194,12 @@ void virtual_init_user_shared_data(void)
     case IMAGE_FILE_MACHINE_ARM64: data->NativeProcessorArchitecture = PROCESSOR_ARCHITECTURE_ARM64; break;
     }
 
+    if (!data->NtSystemRoot[0])
+    {
+        static const WCHAR default_windirW[] = {'C',':','\\','w','i','n','d','o','w','s',0};
+        wcscpy( data->NtSystemRoot, default_windirW );
+    }
+
     init_shared_data_cpuinfo( data );
     munmap( data, sizeof(*data) );
 }
@@ -5135,6 +5505,7 @@ static NTSTATUS check_write_access( void *base, size_t size, BOOL *has_write_wat
         if (vprot & VPROT_WRITEWATCH) *has_write_watch = TRUE;
         if (!(get_unix_prot( vprot & ~VPROT_WRITEWATCH ) & PROT_WRITE))
             return STATUS_INVALID_USER_BUFFER;
+        wx_open_for_kernel( addr + i, vprot );
     }
     if (*has_write_watch)
         mprotect_range( addr, size, 0, VPROT_WRITEWATCH );  /* temporarily enable write access */
@@ -5330,6 +5701,31 @@ BOOL virtual_check_buffer_for_write( void *ptr, SIZE_T size )
     }
     __ENDTRY
     return TRUE;
+}
+
+
+/* Read one committed application instruction byte with permissions and data protected by the same lock.
+ * SEC_RESERVE views require a server commitment query and are outside this diagnostic's bounded fetch. */
+BOOL virtual_read_executable_byte( const void *addr, BYTE *value )
+{
+    struct file_view *view;
+    sigset_t sigset;
+    BYTE vprot;
+    BOOL ret = FALSE;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    if ((view = find_view( addr, 1 )) && !(view->protect & (VPROT_SYSTEM | SEC_RESERVE)))
+    {
+        vprot = get_page_vprot( addr );
+        if ((vprot & (VPROT_COMMITTED | VPROT_EXEC | VPROT_GUARD)) == (VPROT_COMMITTED | VPROT_EXEC) &&
+            (get_unix_prot( get_host_page_vprot( addr )) & PROT_READ))
+        {
+            *value = *(const BYTE *)addr;
+            ret = TRUE;
+        }
+    }
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return ret;
 }
 
 
@@ -5551,6 +5947,7 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
                     set_page_vprot_bits( base, view->size, VPROT_EXECMODE, 0 );
                 }
 #endif
+                wx_why = "alloc";
                 if (vprot & VPROT_EXEC || needs_force_exec( base )) mprotect_range( base, size, 0, 0 );
             }
         }
@@ -5565,7 +5962,7 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
         if (!(view = find_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
         else if (view->protect & SEC_FILE) status = STATUS_ALREADY_COMMITTED;
         else if (view->protect & VPROT_FREE_PLACEHOLDER) status = STATUS_CONFLICTING_ADDRESSES;
-        else if (!(status = set_protection( view, base, size, protect )) && (view->protect & SEC_RESERVE))
+        else if ((wx_why = "commit"), !(status = set_protection( view, base, size, protect )) && (view->protect & SEC_RESERVE))
         {
             SERVER_START_REQ( add_mapping_committed_range )
             {
@@ -5604,7 +6001,7 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
  *             NtAllocateVirtualMemory   (NTDLL.@)
  *             ZwAllocateVirtualMemory   (NTDLL.@)
  */
-NTSTATUS WINAPI NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR zero_bits,
+static NTSTATUS real_NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR zero_bits,
                                          SIZE_T *size_ptr, ULONG type, ULONG protect )
 {
     static const ULONG type_mask = MEM_COMMIT | MEM_RESERVE | MEM_RESET | MEM_TOP_DOWN |
@@ -5741,7 +6138,7 @@ static NTSTATUS get_extended_params( const MEM_EXTENDED_PARAMETER *parameters, U
  *             NtAllocateVirtualMemoryEx   (NTDLL.@)
  *             ZwAllocateVirtualMemoryEx   (NTDLL.@)
  */
-NTSTATUS WINAPI NtAllocateVirtualMemoryEx( HANDLE process, PVOID *ret, SIZE_T *size_ptr, ULONG type,
+static NTSTATUS real_NtAllocateVirtualMemoryEx( HANDLE process, PVOID *ret, SIZE_T *size_ptr, ULONG type,
                                            ULONG protect, MEM_EXTENDED_PARAMETER *parameters,
                                            ULONG count )
 {
@@ -5804,7 +6201,7 @@ NTSTATUS WINAPI NtAllocateVirtualMemoryEx( HANDLE process, PVOID *ret, SIZE_T *s
  *             NtFreeVirtualMemory   (NTDLL.@)
  *             ZwFreeVirtualMemory   (NTDLL.@)
  */
-NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *size_ptr, ULONG type )
+static NTSTATUS real_NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *size_ptr, ULONG type )
 {
     struct file_view *view;
     char *base;
@@ -5896,7 +6293,7 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
  *             NtProtectVirtualMemory   (NTDLL.@)
  *             ZwProtectVirtualMemory   (NTDLL.@)
  */
-NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *size_ptr,
+static NTSTATUS real_NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *size_ptr,
                                         ULONG new_prot, ULONG *old_prot )
 {
     struct file_view *view;
@@ -5950,6 +6347,7 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
         if (get_committed_size( view, base, size, &vprot, VPROT_COMMITTED ) >= size && (vprot & VPROT_COMMITTED))
         {
             old = get_win32_prot( vprot, view->protect );
+            wx_why = "protect";
             status = set_protection( view, base, size, new_prot );
         }
         else status = STATUS_NOT_COMMITTED;
@@ -6726,7 +7124,7 @@ NTSTATUS WINAPI NtUnlockVirtualMemory( HANDLE process, PVOID *addr, SIZE_T *size
  *             NtMapViewOfSection   (NTDLL.@)
  *             ZwMapViewOfSection   (NTDLL.@)
  */
-NTSTATUS WINAPI NtMapViewOfSection( HANDLE handle, HANDLE process, PVOID *addr_ptr, ULONG_PTR zero_bits,
+static NTSTATUS real_NtMapViewOfSection( HANDLE handle, HANDLE process, PVOID *addr_ptr, ULONG_PTR zero_bits,
                                     SIZE_T commit_size, const LARGE_INTEGER *offset_ptr, SIZE_T *size_ptr,
                                     SECTION_INHERIT inherit, ULONG alloc_type, ULONG protect )
 {
@@ -6805,7 +7203,7 @@ NTSTATUS WINAPI NtMapViewOfSection( HANDLE handle, HANDLE process, PVOID *addr_p
  *             NtMapViewOfSectionEx   (NTDLL.@)
  *             ZwMapViewOfSectionEx   (NTDLL.@)
  */
-NTSTATUS WINAPI NtMapViewOfSectionEx( HANDLE handle, HANDLE process, PVOID *addr_ptr,
+static NTSTATUS real_NtMapViewOfSectionEx( HANDLE handle, HANDLE process, PVOID *addr_ptr,
                                       const LARGE_INTEGER *offset_ptr, SIZE_T *size_ptr,
                                       ULONG alloc_type, ULONG protect,
                                       MEM_EXTENDED_PARAMETER *parameters, ULONG count )
@@ -6952,7 +7350,7 @@ done:
  *             NtUnmapViewOfSection   (NTDLL.@)
  *             ZwUnmapViewOfSection   (NTDLL.@)
  */
-NTSTATUS WINAPI NtUnmapViewOfSection( HANDLE process, PVOID addr )
+static NTSTATUS real_NtUnmapViewOfSection( HANDLE process, PVOID addr )
 {
     return unmap_view_of_section( process, addr, 0 );
 }
@@ -6961,7 +7359,7 @@ NTSTATUS WINAPI NtUnmapViewOfSection( HANDLE process, PVOID addr )
  *             NtUnmapViewOfSectionEx   (NTDLL.@)
  *             ZwUnmapViewOfSectionEx   (NTDLL.@)
  */
-NTSTATUS WINAPI NtUnmapViewOfSectionEx( HANDLE process, PVOID addr, ULONG flags )
+static NTSTATUS real_NtUnmapViewOfSectionEx( HANDLE process, PVOID addr, ULONG flags )
 {
     static const ULONG type_mask = MEM_UNMAP_WITH_TRANSIENT_BOOST | MEM_PRESERVE_PLACEHOLDER;
 
@@ -7296,6 +7694,204 @@ static unsigned int retry_own_write( HANDLE process, void *addr, const void *buf
 }
 #endif
 
+#ifdef __APPLE__
+static int is_apple_silicon(void)
+{
+    static int apple_silicon_status, did_check = 0;
+    if (!did_check)
+    {
+        /* returns 0 for native process or on error, 1 for translated */
+        int ret = 0;
+        size_t size = sizeof(ret);
+        if (sysctlbyname( "sysctl.proc_translated", &ret, &size, NULL, 0 ) == -1)
+            apple_silicon_status = 0;
+        else
+            apple_silicon_status = ret;
+
+        did_check = 1;
+    }
+
+    return apple_silicon_status;
+}
+
+/* CW HACK 18947
+ * If mach_vm_write() is used to modify code cross-process (which is how we implement
+ * NtWriteVirtualMemory), Rosetta won't notice the change and will execute the "old" code.
+ *
+ * To work around this, after the write completes,
+ * toggle the executable bit (from inside the target process) on/off for any executable
+ * pages that were modified, to force Rosetta to re-translate it.
+ */
+static void toggle_executable_pages_for_rosetta( HANDLE process, void *addr, SIZE_T size )
+{
+    MEMORY_BASIC_INFORMATION info;
+    NTSTATUS status;
+    SIZE_T ret;
+
+    if (!is_apple_silicon())
+        return;
+
+    status = NtQueryVirtualMemory( process, addr, MemoryBasicInformation, &info, sizeof(info), &ret );
+
+    if (!status && (info.AllocationProtect & 0xf0))
+    {
+        DWORD origprot, noexec;
+        noexec = info.AllocationProtect & ~0xf0;
+        if (!noexec) noexec = PAGE_NOACCESS;
+
+        NtProtectVirtualMemory( process, &addr, &size, noexec, &origprot );
+        NtProtectVirtualMemory( process, &addr, &size, origprot, &noexec );
+    }
+}
+#endif
+
+/* Patch 0007: experiment switches for the executable-page defect seen on the Rosetta route, all off by default.
+ *   WINE_ROSETTA_FLUSH_TOGGLE=1    NtFlushInstructionCache re-toggles the executable pages of the range
+ *   WINE_ROSETTA_PROTECT_TOGGLE=1  NtProtectVirtualMemory re-toggles the range when it gains an execute bit
+ *   WINE_TRACE_PAGE=<hexstart>-<hexend>  numeric "wine-trace:" lines for calls that touch the window
+ * The environment is read once, on first use. */
+#define ROSETTA_EXEC_BITS (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
+
+static volatile int rosetta_switches_state;   /* 0 unread, 1 read */
+static int rosetta_flush_toggle, rosetta_protect_toggle, trace_page_on;
+static ULONG_PTR trace_page_start, trace_page_end;
+
+#ifdef __x86_64__
+extern ULONG_PTR syscall_caller_address(void);
+#else
+static inline ULONG_PTR syscall_caller_address(void) { return 0; }
+#endif
+
+static void trace_line( const char *fmt, ... ) __attribute__((format(printf,1,2)));
+static void trace_line( const char *fmt, ... )
+{
+    char buf[256];
+    va_list args;
+    int len;
+
+    va_start( args, fmt );
+    len = vsnprintf( buf, sizeof(buf), fmt, args );
+    va_end( args );
+    if (len > 0) write( 2, buf, len < (int)sizeof(buf) ? len : (int)sizeof(buf) - 1 );
+}
+
+static ULONG trace_tid(void)
+{
+    return trace_teb_ready ? HandleToULong( NtCurrentTeb()->ClientId.UniqueThread ) : 0;
+}
+
+static void rosetta_switches_init(void)
+{
+    const char *s;
+    char *end;
+    ULONG_PTR start, stop;
+
+    if (rosetta_switches_state) return;
+    if ((s = getenv( "WINE_ROSETTA_FLUSH_TOGGLE" ))) rosetta_flush_toggle = atoi( s ) > 0;
+    if ((s = getenv( "WINE_ROSETTA_PROTECT_TOGGLE" ))) rosetta_protect_toggle = atoi( s ) > 0;
+    if ((s = getenv( "WINE_TRACE_PAGE" )))
+    {
+        start = strtoull( s, &end, 16 );
+        if (*end == '-' && (stop = strtoull( end + 1, &end, 16 )) > start && !*end)
+        {
+            trace_page_start = start;
+            trace_page_end = stop;
+            trace_page_on = 1;
+        }
+    }
+    __sync_synchronize();
+    rosetta_switches_state = 1;
+}
+
+/* One line per process, printed on the first traced call once the TEB can be read for the process id. */
+static void trace_announce(void)
+{
+    static volatile int announced;
+
+    if (announced || !trace_teb_ready) return;
+    announced = 1;
+    trace_line( "wine-trace: window=%lx-%lx pid=%lx\n", (unsigned long)trace_page_start,
+                (unsigned long)trace_page_end, (unsigned long)HandleToULong( NtCurrentTeb()->ClientId.UniqueProcess ) );
+}
+
+static inline void rosetta_switches(void)
+{
+    if (__builtin_expect( !rosetta_switches_state, 0 )) rosetta_switches_init();
+    if (__builtin_expect( trace_page_on, 0 )) trace_announce();
+}
+
+static BOOL trace_page_hit( const void *addr, SIZE_T size )
+{
+    ULONG_PTR a = (ULONG_PTR)addr, e = a + (size ? size : 1);
+
+    if (!trace_page_on) return FALSE;
+    return a < trace_page_end && e > trace_page_start;
+}
+
+static unsigned int trace_hash64( const void *addr, SIZE_T size )
+{
+    const BYTE *p = addr;
+    unsigned int hash = 2166136261u;
+    SIZE_T i, n = size < 64 ? size : 64;
+
+    if (!n || !virtual_check_buffer_for_read( p, n )) return 0;
+    for (i = 0; i < n; i++) hash = (hash ^ p[i]) * 16777619u;
+    return hash;
+}
+
+static void trace_op( const char *op, const void *addr, SIZE_T size, ULONG prot, ULONG old, unsigned int status,
+                      BOOL hash )
+{
+    if (!trace_page_hit( addr, size )) return;
+    trace_line( "wine-trace: op=%s tid=%x addr=%lx size=%lx prot=%x old=%x status=%x ret=%lx", op,
+                (unsigned)trace_tid(), (unsigned long)addr, (unsigned long)size, prot, old, status,
+                (unsigned long)syscall_caller_address() );
+    if (hash && !status && size) trace_line( " fnv=%08x", (unsigned)trace_hash64( addr, size ) );
+    trace_line( "\n" );
+}
+
+#ifdef __APPLE__
+/* Round-trip every committed executable region of [addr, addr+size) of the current process through a
+ * non-executable protection, using each region's own current protection and honouring the results. */
+static void rosetta_toggle_range( void *addr, SIZE_T size )
+{
+    char *p = ROUND_ADDR( addr, page_mask ), *end = (char *)ROUND_ADDR( (char *)addr + size + page_mask, page_mask );
+
+    if (!is_apple_silicon()) return;
+    while (p < end)
+    {
+        MEMORY_BASIC_INFORMATION info;
+        SIZE_T ret;
+        char *rstart, *rend;
+
+        if (NtQueryVirtualMemory( NtCurrentProcess(), p, MemoryBasicInformation, &info, sizeof(info), &ret )) break;
+        rstart = p;
+        rend = (char *)info.BaseAddress + info.RegionSize;
+        if (rend > end) rend = end;
+        if (info.State == MEM_COMMIT && (info.Protect & ROSETTA_EXEC_BITS) && !(info.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+        {
+            void *base = rstart;
+            SIZE_T len = rend - rstart;
+            ULONG orig = info.Protect, junk;
+            /* the same access without the execute bit: X -> NOACCESS, XR -> R, XRW -> RW, XWC -> WC */
+            ULONG noexec = ((orig & 0xff) >> 4) | (orig & ~0xffu);
+            unsigned int st1, st2 = 0;
+
+            st1 = real_NtProtectVirtualMemory( NtCurrentProcess(), &base, &len, noexec, &junk );
+            if (!st1)
+            {
+                base = rstart;
+                len = rend - rstart;
+                if ((st2 = real_NtProtectVirtualMemory( NtCurrentProcess(), &base, &len, orig, &junk )))
+                    ERR( "could not restore protection %x on %p-%p\n", orig, rstart, rend );
+            }
+            trace_op( "toggle", rstart, rend - rstart, orig, noexec, st1 ? st1 : st2, FALSE );
+        }
+        if (rend <= p) break;
+        p = rend;
+    }
+}
+#endif
 
 /***********************************************************************
  *             NtWriteVirtualMemory   (NTDLL.@)
@@ -7334,12 +7930,17 @@ NTSTATUS WINAPI NtWriteVirtualMemory( HANDLE process, void *addr, const void *bu
         }
         free( copy );
 #endif
+#ifdef __APPLE__
+        toggle_executable_pages_for_rosetta( process, addr, size );
+#endif
     }
     else
     {
         status = STATUS_PARTIAL_COPY;
         size = 0;
     }
+    rosetta_switches();
+    if (trace_page_on && process == NtCurrentProcess()) trace_op( "write", addr, size, 0, 0, status, TRUE );
     if (bytes_written) *bytes_written = size;
     return status;
 }
@@ -7487,7 +8088,14 @@ NTSTATUS WINAPI NtSetInformationVirtualMemory( HANDLE process,
 NTSTATUS WINAPI NtFlushInstructionCache( HANDLE handle, const void *addr, SIZE_T size )
 {
 #if defined(__x86_64__) || defined(__i386__)
-    /* no-op */
+    rosetta_switches();
+    if (handle == GetCurrentProcess() || handle == NULL)
+    {
+#ifdef __APPLE__
+        if (rosetta_flush_toggle && size) rosetta_toggle_range( (void *)addr, size );
+#endif
+        trace_op( "flush", addr, size, 0, 0, 0, TRUE );
+    }
 #elif defined(HAVE___CLEAR_CACHE)
     if (handle == GetCurrentProcess())
     {
@@ -7751,3 +8359,100 @@ NTSTATUS WINAPI NtWow64IsProcessorFeaturePresent( UINT feature )
 }
 
 #endif  /* _WIN64 */
+
+
+/* Patch 0007: thin entry points over the real implementations, for the experiment switches and tracing. */
+
+NTSTATUS WINAPI NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR zero_bits, SIZE_T *size_ptr,
+                                         ULONG type, ULONG protect )
+{
+    NTSTATUS status = real_NtAllocateVirtualMemory( process, ret, zero_bits, size_ptr, type, protect );
+
+    rosetta_switches();
+    if (trace_page_on && process == NtCurrentProcess() && ret && size_ptr)
+        trace_op( "alloc", *ret, *size_ptr, protect, type, status, FALSE );
+    return status;
+}
+
+NTSTATUS WINAPI NtAllocateVirtualMemoryEx( HANDLE process, PVOID *ret, SIZE_T *size_ptr, ULONG type,
+                                           ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count )
+{
+    NTSTATUS status = real_NtAllocateVirtualMemoryEx( process, ret, size_ptr, type, protect, parameters, count );
+
+    rosetta_switches();
+    if (trace_page_on && process == NtCurrentProcess() && ret && size_ptr)
+        trace_op( "alloc", *ret, *size_ptr, protect, type, status, FALSE );
+    return status;
+}
+
+NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *size_ptr, ULONG type )
+{
+    void *addr = addr_ptr ? *addr_ptr : NULL;
+    SIZE_T size = size_ptr ? *size_ptr : 0;
+    NTSTATUS status = real_NtFreeVirtualMemory( process, addr_ptr, size_ptr, type );
+
+    rosetta_switches();
+    if (trace_page_on && process == NtCurrentProcess()) trace_op( "free", addr, size, 0, type, status, FALSE );
+    return status;
+}
+
+NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *size_ptr, ULONG new_prot,
+                                        ULONG *old_prot )
+{
+    void *addr = addr_ptr ? *addr_ptr : NULL;
+    SIZE_T size = size_ptr ? *size_ptr : 0;
+    NTSTATUS status = real_NtProtectVirtualMemory( process, addr_ptr, size_ptr, new_prot, old_prot );
+
+    rosetta_switches();
+#ifdef __APPLE__
+    if (rosetta_protect_toggle && !status && process == NtCurrentProcess() && (new_prot & ROSETTA_EXEC_BITS))
+        rosetta_toggle_range( addr, size );
+#endif
+    if (trace_page_on && process == NtCurrentProcess())
+        trace_op( "protect", addr, size, new_prot, old_prot && !status ? *old_prot : 0, status, FALSE );
+    return status;
+}
+
+NTSTATUS WINAPI NtMapViewOfSection( HANDLE handle, HANDLE process, PVOID *addr_ptr, ULONG_PTR zero_bits,
+                                    SIZE_T commit_size, const LARGE_INTEGER *offset_ptr, SIZE_T *size_ptr,
+                                    SECTION_INHERIT inherit, ULONG alloc_type, ULONG protect )
+{
+    NTSTATUS status = real_NtMapViewOfSection( handle, process, addr_ptr, zero_bits, commit_size, offset_ptr,
+                                               size_ptr, inherit, alloc_type, protect );
+
+    rosetta_switches();
+    if (trace_page_on && process == NtCurrentProcess() && addr_ptr && size_ptr)
+        trace_op( "map", *addr_ptr, *size_ptr, protect, alloc_type, status, FALSE );
+    return status;
+}
+
+NTSTATUS WINAPI NtMapViewOfSectionEx( HANDLE handle, HANDLE process, PVOID *addr_ptr, const LARGE_INTEGER *offset_ptr,
+                                      SIZE_T *size_ptr, ULONG alloc_type, ULONG protect,
+                                      MEM_EXTENDED_PARAMETER *parameters, ULONG count )
+{
+    NTSTATUS status = real_NtMapViewOfSectionEx( handle, process, addr_ptr, offset_ptr, size_ptr, alloc_type,
+                                                 protect, parameters, count );
+
+    rosetta_switches();
+    if (trace_page_on && process == NtCurrentProcess() && addr_ptr && size_ptr)
+        trace_op( "map", *addr_ptr, *size_ptr, protect, alloc_type, status, FALSE );
+    return status;
+}
+
+NTSTATUS WINAPI NtUnmapViewOfSection( HANDLE process, PVOID addr )
+{
+    NTSTATUS status = real_NtUnmapViewOfSection( process, addr );
+
+    rosetta_switches();
+    if (trace_page_on && process == NtCurrentProcess()) trace_op( "unmap", addr, 1, 0, 0, status, FALSE );
+    return status;
+}
+
+NTSTATUS WINAPI NtUnmapViewOfSectionEx( HANDLE process, PVOID addr, ULONG flags )
+{
+    NTSTATUS status = real_NtUnmapViewOfSectionEx( process, addr, flags );
+
+    rosetta_switches();
+    if (trace_page_on && process == NtCurrentProcess()) trace_op( "unmap", addr, 1, 0, flags, status, FALSE );
+    return status;
+}

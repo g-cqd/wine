@@ -9,6 +9,7 @@ SOURCES = \
 	env.c \
 	error.c \
 	exception.c \
+	exports.c \
 	file.c \
 	generated.c \
 	info.c \
@@ -23,6 +24,7 @@ SOURCES = \
 	rtlstr.c \
 	string.c \
 	sync.c \
+	syscall.c \
 	testdll.c \
 	testdll.spec \
 	thread.c \

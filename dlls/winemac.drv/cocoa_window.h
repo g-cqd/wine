@@ -94,6 +94,19 @@
     CAShapeLayer* contentViewMaskLayer;
     CGRect contentViewMaskRect;
     BOOL shapePending;
+
+    /* Native full-screen space for a window covering its monitor
+       (FullscreenMode=native).  While the window is in that space, its Cocoa
+       frame is the one AppKit chose, which on a display with a camera housing
+       is shorter than the screen; Windows keeps the frame it set, held in
+       fullScreenWineFrame, and the content is scaled to fit. */
+    BOOL wantsNativeFullScreen;       /* Win32 asked for the space */
+    BOOL inAutoFullScreen;            /* we entered the space for Win32 */
+    BOOL minimizedInSpace;            /* Win32 minimized it while the app was inactive; it stays in its space */
+    BOOL suppressAutoFullScreen;      /* the user left it; don't re-enter */
+    NSRect fullScreenWineFrame;       /* frame Win32 set, Cocoa coordinates */
+    NSRect fullScreenSourceRect;      /* mask rect in content coordinates, or empty */
+    CALayer* fullScreenBackdropLayer; /* black under the client views while in the space */
 }
 
 @property (retain, readonly, nonatomic) WineEventQueue* queue;
@@ -134,5 +147,13 @@
 
     - (void) setImeCompositionRect:(CGRect)rect fallback:(BOOL)fallback;
     - (BOOL) getImeCompositionRect:(CGRect*)rect;
+    /* Mapping of global points (Quartz coordinates: top-left origin, in
+       points) between where the content shows on screen and where Win32
+       placed it, while the window is scaled in a native full-screen space. */
+    - (BOOL) isScaledInFullScreen;
+    - (BOOL) isInAutoFullScreen;
+    - (CGPoint) winePointFromScreenPoint:(CGPoint)point;
+    - (CGPoint) screenPointFromWinePoint:(CGPoint)point;
+    - (CGFloat) wineUnitsPerScreenUnit;
 
 @end

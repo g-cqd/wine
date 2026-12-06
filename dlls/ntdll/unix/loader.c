@@ -245,12 +245,33 @@ static char *build_relative_path( const char *base, const char *from, const char
     return ret;
 }
 
+#if defined(__APPLE__) && defined(__aarch64__)
+/* Native arm64: the 4 KiB page size (and the low 4 GiB) exist only in processes created with
+ * posix_spawnattr_set_4k_page_size_np() from an entitled binary, and the attribute is NOT inherited
+ * by fork/exec, posix_spawn without it, or POSIX_SPAWN_SETEXEC. Every spawn or exec of the entitled Wine
+ * loader must therefore go through here. Never use it for other binaries (wineserver, system tools): they are
+ * not entitled and the spawn fails with EBADMACHO. */
+static int spawn_wine_binary( pid_t *pid, const char *path, char **argv, BOOL setexec )
+{
+    posix_spawnattr_t attr;
+    int ret;
+
+    posix_spawnattr_init( &attr );
+    posix_spawnattr_set_4k_page_size_np( &attr );
+    if (setexec) posix_spawnattr_setflags( &attr, POSIX_SPAWN_SETEXEC );
+    ret = posix_spawn( pid, path, NULL, &attr, argv, environ );
+    posix_spawnattr_destroy( &attr );
+    return ret;
+}
+#endif
+
 /* build a path to a binary and exec it */
 static int build_path_and_exec( pid_t *pid, const char *dir, const char *name, char **argv )
 {
     int ret;
 
     argv[0] = build_path( dir, name );
+    /* the wineserver runs no Windows code: it stays an unentitled, 16K-page process on arm64 macOS */
     ret = posix_spawn( pid, argv[0], NULL, NULL, argv, environ );
     free( argv[0] );
     return ret;
@@ -426,6 +447,31 @@ DECLSPEC_EXPORT void set_compat_force_nx( int value )
 
 int get_compat_force_nx(void)
 {
+    /* Under Rosetta every page that is writable and executable costs a Mach round trip on first
+     * touch, and DEP off makes every readable mapping executable, so a 32-bit process that turns
+     * it off crawls (athei/wine-build#3 measured a 190x frame time from one LoadLibrary). There,
+     * unless compatdb.so chose, keep DEP permanently on, as the Windows AlwaysOn policy does.
+     * WINE_FORCE_NX=0 (or WINE_DISABLE_NX_COMPAT=0) leaves DEP to the program on any host; any
+     * other value keeps it permanently on on every host. */
+    static int env_force_nx = -2;
+
+    if (env_force_nx == -2)
+    {
+        const char *env = getenv( "WINE_FORCE_NX" );
+
+        if (!env) env = getenv( "WINE_DISABLE_NX_COMPAT" );
+        env_force_nx = env ? strcmp( env, "0" ) != 0 : -1;
+    }
+    if (env_force_nx != -1) return env_force_nx;
+#if defined(__APPLE__) && defined(__x86_64__)
+    if (compat_force_nx == -1)
+    {
+        int translated = 0;
+        size_t size = sizeof(translated);
+
+        if (!sysctlbyname( "sysctl.proc_translated", &translated, &size, NULL, 0 ) && translated) return 1;
+    }
+#endif
     return compat_force_nx;
 }
 
@@ -585,7 +631,7 @@ static void set_home_dir(void)
     }
     if ((p = strrchr( name, '/' ))) name = p + 1;
     if ((p = strrchr( name, '\\' ))) name = p + 1;
-    home_dir = strdup( home );
+    home_dir = home ? strdup( home ) : NULL;
     user_name = strdup( name );
 }
 
@@ -821,10 +867,13 @@ static int exec_wineserver( pid_t *pid, char **argv )
     if (!build_path_and_exec( pid, bin_dir, "wineserver", argv )) return 0;
     if ((path = getenv( "WINESERVER" )) && !build_path_and_exec( pid, "", path, argv )) return 0;
 
-    if ((path = getenv( "PATH" )))
+    if ((path = getenv( "PATH" )) && (path = strdup( path )))
     {
-        for (path = strtok( strdup( path ), ":" ); path; path = strtok( NULL, ":" ))
-            if (!build_path_and_exec( pid, path, "wineserver", argv )) return 0;
+        char *dir;
+        for (dir = strtok( path, ":" ); dir; dir = strtok( NULL, ":" ))
+            if (!build_path_and_exec( pid, dir, "wineserver", argv )) break;
+        free( path );
+        if (dir) return 0;
     }
     return build_path_and_exec( pid, BINDIR, "wineserver", argv );
 }
@@ -2206,7 +2255,7 @@ static void load_ntdll(void)
     const char *pe_dir = get_pe_dir( current_machine );
     USHORT machine = current_machine;
     unsigned int status;
-    SECTION_IMAGE_INFORMATION info;
+    SECTION_IMAGE_INFORMATION info = {0};
     OBJECT_ATTRIBUTES attr;
     UNICODE_STRING str;
     void *module;
@@ -2230,6 +2279,11 @@ static void load_ntdll(void)
     if (status == STATUS_IMAGE_NOT_AT_BASE) status = virtual_relocate_module( module );
     if (status) fatal_error( "failed to load %s error %x\n", name, status );
     free( name );
+#ifdef __x86_64__
+    /* resolve the Windows syscall table before any guest code can patch
+     * the syscall stubs (unix/winsyscall.c) */
+    init_windows_syscall_cache( module, info.ImageFileSize );
+#endif
     load_ntdll_functions( module );
     if (is_arm64ec()) redirect_ntdll_functions( module );
 }
@@ -2311,7 +2365,7 @@ static void load_apiset_dll(void)
 static void load_wow64_ntdll( USHORT machine )
 {
     static const WCHAR ntdllW[] = {'n','t','d','l','l','.','d','l','l',0};
-    SECTION_IMAGE_INFORMATION info;
+    SECTION_IMAGE_INFORMATION info = {0};
     UNICODE_STRING nt_name;
     void *module;
     unsigned int status;
@@ -2369,6 +2423,41 @@ static ULONG_PTR get_image_address(void)
  * CW Hack 24067: load compatdb.so, whose initializer applies the rules that
  * match the process, before the first PE code runs.
  */
+#if defined(__APPLE__) && defined(__x86_64__)
+static __thread struct tm localtime_tls;
+static struct tm *my_localtime(const time_t *timep)
+{
+    return localtime_r(timep, &localtime_tls);
+}
+
+static void hook_localtime(void)
+{
+    static int hooked;
+    size_t offset;
+    struct hooked_function
+    {
+        char jmp[8];
+        const void *dst;
+    } *hooked_function = (void *)localtime;
+    ULONG_PTR intval = (ULONG_PTR)localtime;
+
+    if (hooked) return;
+    hooked = 1;
+    intval -= (intval % 4096);
+    mprotect((void *)intval, 0x2000, PROT_EXEC | PROT_READ | PROT_WRITE);
+    offset = offsetof(struct hooked_function, dst) - offsetof(struct hooked_function, jmp) - 0x6;
+    hooked_function->jmp[0] = 0xff;
+    hooked_function->jmp[1] = 0x25;
+    hooked_function->jmp[2] = offset;
+    hooked_function->jmp[3] = 0x00;
+    hooked_function->jmp[4] = 0x00;
+    hooked_function->jmp[5] = 0x00;
+    hooked_function->jmp[6] = 0xcc;
+    hooked_function->jmp[7] = 0xcc;
+    hooked_function->dst = my_localtime;
+}
+#endif
+
 static void load_compatdb(void)
 {
     char *name, *image = NULL;
@@ -2407,6 +2496,10 @@ static void start_main_thread(void)
     struct thread_data *data = virtual_alloc_first_thread_data();
 
     server_init_process( data );
+#ifdef __x86_64__
+    /* ';'-separated image file names that also get the EA anti-cheat Zw stub patch */
+    eaac_patch_init_env( getenv("WINE_EAAC_PATCH_EXES") );
+#endif
     msync_init();
     virtual_map_user_shared_data();
     init_cpu_info();
@@ -2421,6 +2514,14 @@ static void start_main_thread(void)
     load_wow64_ntdll( main_image_info.Machine );
     load_apiset_dll();
     load_compatdb();
+#if defined(__APPLE__) && defined(__x86_64__)
+    {
+        const char *shared = getenv( "WINE_MACOS_SHARED_GS" );
+        const char *dll_dir = hub_rules_dll_dir();
+        if ((shared && atoi( shared )) || (dll_dir && strstr( dll_dir, "d3dmetal" )))
+            hook_localtime();
+    }
+#endif
     /* compatdb.so may have forced large address awareness after
      * virtual_alloc_first_teb made the first decision. */
     virtual_recheck_large_address_space();

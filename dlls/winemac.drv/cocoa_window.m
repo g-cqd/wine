@@ -298,6 +298,7 @@ static inline BOOL stage_manager_enabled(void)
     - (void) updateHasMetalViewExcluding:(NSView*)excluded;
     - (void) addCALayerHostViewWithContextId:(CAContextID)contextId;
     - (void) removeCALayerHostView:(CAContextID)contextId;
+    - (BOOL) hasAcceleratedContent;
 
 @end
 
@@ -681,7 +682,10 @@ static inline BOOL stage_manager_enabled(void)
 
         _everHadGLContext = YES;
         if (!hadContext)
+        {
             [self invalidateHasGLDescendant];
+            [(WineWindow*)[self window] acceleratedContentDidAppear];
+        }
         [(WineWindow*)[self window] updateForGLSubviews];
     }
 
@@ -777,6 +781,7 @@ static inline BOOL stage_manager_enabled(void)
         _metalView = view;
 
         [(WineWindow*)self.window windowDidDrawContent];
+        [(WineWindow*)self.window acceleratedContentDidAppear];
 
         return _metalView;
     }
@@ -811,6 +816,21 @@ static inline BOOL stage_manager_enabled(void)
         NSNumber* key = @(contextId);
         [[_caLayerHosts objectForKey:key] removeFromSuperlayer];
         [_caLayerHosts removeObjectForKey:key];
+    }
+
+    /* Whether Metal, OpenGL or D3DMetal draws into this view or a descendant:
+       only such windows go to a native full-screen space.  A GDI-only window
+       covering its screen stays a borderless window. */
+    - (BOOL) hasAcceleratedContent
+    {
+        if (_metalView || _everHadGLContext || d3dmetal_client_surface)
+            return YES;
+        for (NSView* view in [self subviews])
+        {
+            if ([view isKindOfClass:[WineContentView class]] && [(WineContentView*)view hasAcceleratedContent])
+                return YES;
+        }
+        return NO;
     }
 
     - (void) setLayerRetinaProperties:(BOOL)mode
@@ -1091,6 +1111,16 @@ static inline BOOL stage_manager_enabled(void)
 @end
 
 
+/* In Retina mode a Win32 unit is a pixel, so a drawable that doesn't match
+   the layer comes from an emulated display mode and is resampled to the
+   physical one: filter it.  Otherwise keep the crisp doubling of non-Retina
+   mode. */
+static NSString* metal_layer_filter(BOOL mode)
+{
+    return (mode && fullscreen_mode != FULLSCREEN_MODE_LEGACY) ? kCAFilterLinear : kCAFilterNearest;
+}
+
+
 @implementation WineMetalView
 
     - (id) initWithFrame:(NSRect)frame device:(id<MTLDevice>)device
@@ -1114,6 +1144,8 @@ static inline BOOL stage_manager_enabled(void)
     - (void) setRetinaMode:(BOOL)mode
     {
         self.layer.contentsScale = mode ? 2.0 : 1.0;
+        self.layer.magnificationFilter = metal_layer_filter(mode);
+        self.layer.minificationFilter = metal_layer_filter(mode);
         [super setRetinaMode:mode];
     }
 
@@ -1141,7 +1173,8 @@ static inline BOOL stage_manager_enabled(void)
         CAMetalLayer *layer = [WineMetalLayer layer];
         layer.device = _device;
         layer.framebufferOnly = YES;
-        layer.magnificationFilter = kCAFilterNearest;
+        layer.magnificationFilter = metal_layer_filter(retina_on);
+        layer.minificationFilter = metal_layer_filter(retina_on);
         layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
         layer.contentsScale = retina_on ? 2.0 : 1.0;
         return layer;
@@ -1261,6 +1294,7 @@ static inline BOOL stage_manager_enabled(void)
         [latentChildWindows release];
         [latentParentWindow release];
         [contentViewMaskLayer release];
+        [fullScreenBackdropLayer release];
         [super dealloc];
     }
 
@@ -1312,16 +1346,25 @@ static inline BOOL stage_manager_enabled(void)
     - (void) adjustFullScreenBehavior:(NSWindowCollectionBehavior)behavior
     {
         NSUInteger style = [self styleMask];
+        BOOL hasParent = self.parentWindow || self.latentParentWindow;
 
-        if (behavior & NSWindowCollectionBehaviorParticipatesInCycle &&
-            style & NSWindowStyleMaskResizable && !(style & NSWindowStyleMaskUtilityWindow) && !maximized &&
-            !(self.parentWindow || self.latentParentWindow))
+        /* A window covering its monitor for Win32 is eligible even when it is
+           borderless or maximized: that is how a game asks for full screen. */
+        if ((behavior & NSWindowCollectionBehaviorParticipatesInCycle &&
+             style & NSWindowStyleMaskResizable && !(style & NSWindowStyleMaskUtilityWindow) && !maximized &&
+             !hasParent) ||
+            (wantsNativeFullScreen && !hasParent))
         {
             behavior |= NSWindowCollectionBehaviorFullScreenPrimary;
             behavior &= ~NSWindowCollectionBehaviorFullScreenAuxiliary;
         }
         else
         {
+            /* Leaving the space happens first; the behavior follows once
+               AppKit is done with it. */
+            if (inAutoFullScreen || enteringFullScreen || exitingFullScreen)
+                return;
+
             behavior &= ~NSWindowCollectionBehaviorFullScreenPrimary;
             behavior |= NSWindowCollectionBehaviorFullScreenAuxiliary;
             if (style & NSWindowStyleMaskFullScreen)
@@ -1333,6 +1376,235 @@ static inline BOOL stage_manager_enabled(void)
             [self setCollectionBehavior:behavior];
             [self adjustFeaturesForState];
         }
+    }
+
+    /* Called on the main thread, after Win32 changed whether the window
+       covers its monitor without a title bar. */
+    - (void) setWantsNativeFullScreen:(BOOL)want
+    {
+        if (want != wantsNativeFullScreen)
+        {
+            wantsNativeFullScreen = want;
+            suppressAutoFullScreen = FALSE;
+            [self adjustFullScreenBehavior:[self collectionBehavior]];
+        }
+        [self updateNativeFullScreen];
+    }
+
+    /* Enter or leave the native full-screen space to match what Win32 wants.
+       Re-evaluated whenever a transition ends or the window is ordered in. */
+    - (void) updateNativeFullScreen
+    {
+        static BOOL updating;   /* main thread only */
+        BOOL inFullScreen = ([self styleMask] & NSWindowStyleMaskFullScreen) != 0;
+
+        /* AppKit may order the window in while it starts a transition, which
+           comes back here. */
+        if (updating || enteringFullScreen || exitingFullScreen)
+            return;
+        updating = TRUE;
+        [self updateNativeFullScreenNow:inFullScreen];
+        updating = FALSE;
+    }
+
+    - (void) updateNativeFullScreenNow:(BOOL)inFullScreen
+    {
+        if (wantsNativeFullScreen && !suppressAutoFullScreen && !inFullScreen)
+        {
+            if (![self isVisible] || [self isMiniaturized] || self.closing)
+                return;
+            if (!([self collectionBehavior] & NSWindowCollectionBehaviorFullScreenPrimary))
+                return;
+            if (![self.contentView hasAcceleratedContent])
+                return;  /* re-evaluated when such content appears */
+
+            /* The program owns the screen now: activate it and give the
+               window the keyboard, as Windows does for an exclusive
+               full-screen window.  (Not -makeKeyAndOrderFront:, which orders
+               the window in again.) */
+            if (!self.noForeground && !self.disabled)
+                [self makeFocused:YES];
+            [super toggleFullScreen:nil];
+        }
+        else if (!wantsNativeFullScreen && inFullScreen && inAutoFullScreen)
+            [super toggleFullScreen:nil];
+        else if (!wantsNativeFullScreen && !inFullScreen)
+            [self adjustFullScreenBehavior:[self collectionBehavior]];
+    }
+
+    - (void) acceleratedContentDidAppear
+    {
+        /* Not from inside the request that attached the content. */
+        if (wantsNativeFullScreen && !inAutoFullScreen)
+            [self performSelector:@selector(updateNativeFullScreen) withObject:nil afterDelay:0];
+    }
+
+    - (BOOL) willEnterNativeFullScreen
+    {
+        return wantsNativeFullScreen && !suppressAutoFullScreen && [self.contentView hasAcceleratedContent];
+    }
+
+    - (BOOL) isInAutoFullScreen
+    {
+        return inAutoFullScreen && ([self styleMask] & NSWindowStyleMaskFullScreen);
+    }
+
+    - (BOOL) isScaledInFullScreen
+    {
+        return inAutoFullScreen;
+    }
+
+    /* The rect of the screen showing the content and the rect of the frame
+       Win32 set, both in Quartz coordinates, and the content view bounds
+       relating them. */
+    - (void) getFullScreenScreenRect:(NSRect*)screenRect wineRect:(NSRect*)wineRect bounds:(NSRect*)bounds
+    {
+        WineApplicationController* controller = [WineApplicationController sharedController];
+
+        *screenRect = [self contentRectForFrameRect:[self frame]];
+        [controller flipRect:screenRect];
+        *wineRect = [self contentRectForFrameRect:fullScreenWineFrame];
+        [controller flipRect:wineRect];
+        *bounds = [[self contentView] bounds];
+    }
+
+    - (CGFloat) wineUnitsPerScreenUnit
+    {
+        NSRect screenRect, wineRect, bounds;
+
+        if (!inAutoFullScreen) return 1;
+        [self getFullScreenScreenRect:&screenRect wineRect:&wineRect bounds:&bounds];
+        if (NSWidth(screenRect) <= 0) return 1;
+        return NSWidth(bounds) / NSWidth(screenRect);
+    }
+
+    - (CGPoint) winePointFromScreenPoint:(CGPoint)point
+    {
+        NSRect screenRect, wineRect, bounds, source;
+        CGFloat scale;
+
+        if (!inAutoFullScreen) return point;
+
+        [self getFullScreenScreenRect:&screenRect wineRect:&wineRect bounds:&bounds];
+        if (NSWidth(screenRect) <= 0 || NSHeight(screenRect) <= 0) return point;
+        scale = NSWidth(bounds) / NSWidth(screenRect);
+
+        point.x = NSMinX(bounds) + (point.x - NSMinX(screenRect)) * scale;
+        point.y = NSMinY(bounds) + (point.y - NSMinY(screenRect)) * scale;
+
+        /* Outside the part of the screen showing Win32 content (the camera
+           housing strip, letterbox bars), stay at its nearest edge. */
+        source = NSIsEmptyRect(fullScreenSourceRect) ?
+                 NSMakeRect(0, 0, NSWidth(wineRect), NSHeight(wineRect)) : fullScreenSourceRect;
+        point.x = fmax(NSMinX(source), fmin(point.x, NSMaxX(source) - 0.5));
+        point.y = fmax(NSMinY(source), fmin(point.y, NSMaxY(source) - 0.5));
+
+        point.x += NSMinX(wineRect);
+        point.y += NSMinY(wineRect);
+        return point;
+    }
+
+    - (CGPoint) screenPointFromWinePoint:(CGPoint)point
+    {
+        NSRect screenRect, wineRect, bounds;
+        CGFloat scale;
+
+        if (!inAutoFullScreen) return point;
+
+        [self getFullScreenScreenRect:&screenRect wineRect:&wineRect bounds:&bounds];
+        if (NSWidth(bounds) <= 0 || NSHeight(bounds) <= 0) return point;
+        scale = NSWidth(screenRect) / NSWidth(bounds);
+
+        point.x = NSMinX(screenRect) + (point.x - NSMinX(wineRect) - NSMinX(bounds)) * scale;
+        point.y = NSMinY(screenRect) + (point.y - NSMinY(wineRect) - NSMinY(bounds)) * scale;
+        return point;
+    }
+
+    /* Fit the content Win32 shows (the mask rect, or the whole frame it set)
+       into the content area AppKit gave the full-screen window, keeping its
+       aspect ratio, through the bounds of the content view. */
+    - (void) updateFullScreenContentTransform
+    {
+        NSView* contentView = [self contentView];
+        NSSize frameSize = [contentView frame].size;
+        NSRect bounds = NSMakeRect(0, 0, frameSize.width, frameSize.height);
+
+        if (inAutoFullScreen && frameSize.width > 0 && frameSize.height > 0)
+        {
+            NSSize wineSize = [self contentRectForFrameRect:fullScreenWineFrame].size;
+            NSRect source = NSIsEmptyRect(fullScreenSourceRect) ?
+                            NSMakeRect(0, 0, wineSize.width, wineSize.height) : fullScreenSourceRect;
+
+            if (source.size.width > 0 && source.size.height > 0)
+            {
+                CGFloat backing = fmax([self backingScaleFactor], 1);
+                CGFloat scale = fmin(frameSize.width / source.size.width, frameSize.height / source.size.height);
+                NSSize fit;
+                NSPoint offset;
+
+                /* Content that already fits is shown 1:1, never resampled. */
+                if (source.size.width <= frameSize.width + 0.5 / backing &&
+                    source.size.height <= frameSize.height + 0.5 / backing)
+                    scale = 1;
+
+                /* Put the content on whole device pixels, centred. */
+                fit.width = round(source.size.width * scale * backing) / backing;
+                fit.height = round(source.size.height * scale * backing) / backing;
+                offset.x = round((frameSize.width - fit.width) / 2 * backing) / backing;
+                offset.y = round((frameSize.height - fit.height) / 2 * backing) / backing;
+
+                bounds.size.width = frameSize.width * source.size.width / fit.width;
+                bounds.size.height = frameSize.height * source.size.height / fit.height;
+                bounds.origin.x = source.origin.x - offset.x * source.size.width / fit.width;
+                bounds.origin.y = source.origin.y - offset.y * source.size.height / fit.height;
+            }
+        }
+
+        if (!NSEqualRects(bounds, [contentView bounds]))
+        {
+            /* AppKit scales the content layer, sublayers included; the
+               window surface is cropped to the new bounds on the next
+               -updateLayer. */
+            [contentView setBounds:bounds];
+            [contentView setNeedsDisplay:YES];
+            [self updateMaskLayer];
+        }
+        [self updateFullScreenBackdrop];
+    }
+
+    /* In the full-screen space only the program's Metal/OpenGL content is
+       shown: everything it doesn't cover is black, not the window surface
+       under it (which a Direct3D program never paints, so it is white).  An
+       opaque layer of our own, below the client views, covers the content
+       view's visible bounds.  The view's own layer is left alone: changing
+       its background or redisplaying it on every frame change makes AppKit
+       reveal the full-screen title bar. */
+    - (void) updateFullScreenBackdrop
+    {
+        CALayer* layer = [[self contentView] layer];
+
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        if (inAutoFullScreen && layer)
+        {
+            if (!fullScreenBackdropLayer)
+            {
+                fullScreenBackdropLayer = [[CALayer alloc] init];
+                fullScreenBackdropLayer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+                fullScreenBackdropLayer.opaque = YES;
+                fullScreenBackdropLayer.zPosition = -1000;
+            }
+            if (fullScreenBackdropLayer.superlayer != layer)
+                [layer insertSublayer:fullScreenBackdropLayer atIndex:0];
+            fullScreenBackdropLayer.frame = layer.bounds;
+        }
+        else if (fullScreenBackdropLayer)
+        {
+            [fullScreenBackdropLayer removeFromSuperlayer];
+            [fullScreenBackdropLayer release];
+            fullScreenBackdropLayer = nil;
+        }
+        [CATransaction commit];
     }
 
     - (void) setWindowFeatures:(const struct macdrv_window_features*)wf
@@ -1493,7 +1765,16 @@ static inline BOOL stage_manager_enabled(void)
             {
                 if ([self wouldBeVisible])
                 {
-                    if (([self styleMask] & NSWindowStyleMaskFullScreen) || stage_manager_enabled())
+                    if ([self isInAutoFullScreen] && !stage_manager_enabled())
+                    {
+                        /* A full-screen game minimizes itself when it loses focus, as it does on Windows.
+                           A window in a full-screen space can't miniaturize, and refusing the minimize
+                           (below) made the program restore and minimize again on every focus change, the
+                           space exiting and re-entering each time.  Leave it in its space, out of view
+                           anyway, and restore it when it becomes key again. */
+                        minimizedInSpace = TRUE;
+                    }
+                    else if (([self styleMask] & NSWindowStyleMaskFullScreen) || stage_manager_enabled())
                     {
                         [self postDidUnminimizeEvent];
                         discard &= ~event_mask_for_type(WINDOW_DID_UNMINIMIZE);
@@ -1516,6 +1797,8 @@ static inline BOOL stage_manager_enabled(void)
                 else
                     pendingMinimize = TRUE;
             }
+            else if (!state->minimized && minimizedInSpace)
+                minimizedInSpace = FALSE;
             else if (!state->minimized && [self isMiniaturized])
             {
                 ignore_windowDeminiaturize = TRUE;
@@ -2001,6 +2284,9 @@ static inline BOOL stage_manager_enabled(void)
 
             if (![self isExcludedFromWindowsMenu])
                 [NSApp addWindowsItem:self title:[self title] filename:NO];
+
+            if (wantsNativeFullScreen)
+                [self updateNativeFullScreen];
         }
     }
 
@@ -2095,6 +2381,10 @@ static inline BOOL stage_manager_enabled(void)
         NSScreen* screen = [[NSScreen screens] firstObject];
         NSRect contentRect = [self contentRectForFrameRect:self.wine_fractionalFrame];
 
+        /* A window on its way into a full-screen space doesn't need the Dock
+           and menu bar hidden over the desktop. */
+        if ([self willEnterNativeFullScreen])
+            return NO;
         return screen && fullscreen && ![self isShaped] && screen_covered_by_rect(contentRect, @[screen]);
     }
 
@@ -2157,6 +2447,18 @@ static inline BOOL stage_manager_enabled(void)
            in the queue. */
         [queue discardEventsMatchingMask:event_mask_for_type(WINDOW_FRAME_CHANGED)
                                forWindow:self];
+
+        /* In the full-screen space AppKit owns the frame.  Remember the one
+           Win32 wants for when the window leaves the space. */
+        if (inAutoFullScreen)
+        {
+            if (!NSIsEmptyRect(contentRect))
+            {
+                fullScreenWineFrame = [self frameRectForContentRect:contentRect];
+                [self updateFullScreenContentTransform];
+            }
+            return;
+        }
 
         if (!NSIsEmptyRect(contentRect))
         {
@@ -2237,6 +2539,8 @@ static inline BOOL stage_manager_enabled(void)
         NSRect content;
         CGFloat top;
 
+        if (inAutoFullScreen)
+            return fullScreenWineFrame;
         if ([self styleMask] & NSWindowStyleMaskFullScreen)
             return frame;
 
@@ -3021,43 +3325,71 @@ static inline BOOL stage_manager_enabled(void)
 
     - (void) setMask:(CGRect)rect
     {
-        /* Draw black bars to cover every part of the window except for 'rect'.
-         * Intended for use on a window covering the full screen.
-         */
+        contentViewMaskRect = rect;
+        fullScreenSourceRect = NSRectFromCGRect(rect);
+        if (inAutoFullScreen)
+            [self updateFullScreenContentTransform];
+        [self updateMaskLayer];
+    }
+
+    /* Draw black bars over every part of the content view's visible bounds
+       outside the rect Win32 shows content in: the mask rect of a window
+       covering its screen in an emulated display mode and, while scaled in a
+       full-screen space, whatever lies outside the frame Win32 set. */
+    - (void) updateMaskLayer
+    {
+        NSView* contentView = [self contentView];
+        NSRect bounds = [contentView bounds], source = fullScreenSourceRect;
+        CGMutablePathRef path;
+        CAShapeLayer* shapeLayer;
+        NSRect bars[4];
+        int i;
+
         if (self.contentViewMaskLayer)
         {
             [self.contentViewMaskLayer removeFromSuperlayer];
             self.contentViewMaskLayer = nil;
         }
 
-        contentViewMaskRect = rect;
-        if (CGRectIsEmpty(rect))
+        if (NSIsEmptyRect(source))
+        {
+            NSSize wineSize;
+
+            if (!inAutoFullScreen)
+                return;
+            wineSize = [self contentRectForFrameRect:fullScreenWineFrame].size;
+            source = NSMakeRect(0, 0, wineSize.width, wineSize.height);
+        }
+
+        bars[0] = NSMakeRect(NSMinX(bounds), NSMinY(bounds), NSMinX(source) - NSMinX(bounds), NSHeight(bounds));
+        bars[1] = NSMakeRect(NSMaxX(source), NSMinY(bounds), NSMaxX(bounds) - NSMaxX(source), NSHeight(bounds));
+        bars[2] = NSMakeRect(NSMinX(source), NSMinY(bounds), NSWidth(source), NSMinY(source) - NSMinY(bounds));
+        bars[3] = NSMakeRect(NSMinX(source), NSMaxY(source), NSWidth(source), NSMaxY(bounds) - NSMaxY(source));
+
+        path = CGPathCreateMutable();
+        for (i = 0; i < 4; i++)
+        {
+            if (NSWidth(bars[i]) > 0 && NSHeight(bars[i]) > 0)
+                CGPathAddRect(path, NULL, NSRectToCGRect(bars[i]));
+        }
+        if (CGPathIsEmpty(path))
+        {
+            CGPathRelease(path);
             return;
+        }
 
-        CAShapeLayer *shapeLayer = [CAShapeLayer layer];
-        /* above the image layer of updateLayer and below the client views,
-           wherever they are inserted, so a client view that covers the bars
-           can be the topmost layer and go direct to the display */
-        shapeLayer.zPosition = -0.5;
-        shapeLayer.bounds = self.contentView.layer.bounds;
-        shapeLayer.position = self.contentView.layer.position;
-        shapeLayer.geometryFlipped = self.contentView.layer.geometryFlipped;
-        shapeLayer.anchorPoint = self.contentView.layer.anchorPoint;
+        /* The content layer's bounds are the view's bounds, so a sublayer
+           with the same frame and bounds draws in content view coordinates. */
+        shapeLayer = [CAShapeLayer layer];
+        shapeLayer.frame = contentView.layer.bounds;
+        shapeLayer.bounds = contentView.layer.bounds;
+        shapeLayer.geometryFlipped = contentView.layer.geometryFlipped;
         shapeLayer.fillColor = CGColorGetConstantColor(kCGColorBlack);
-        shapeLayer.fillRule = kCAFillRuleEvenOdd;
-
-        /* Cover everything around 'rect', not only the bounds the content view
-           has now, so that the bars still reach its edges if it grows before
-           the next mask. */
-        CGMutablePathRef path = CGPathCreateMutable();
-        CGPathAddRect(path, NULL, CGRectInset(CGRectUnion(shapeLayer.bounds, rect),
-                                              -NSWidth(shapeLayer.bounds), -NSHeight(shapeLayer.bounds)));
-        CGPathAddRect(path, NULL, rect);
-
+        shapeLayer.zPosition = 1000;   /* above the client views */
         shapeLayer.path = path;
         CGPathRelease(path);
 
-        [self.contentView.layer addSublayer:shapeLayer];
+        [contentView.layer addSublayer:shapeLayer];
         self.contentViewMaskLayer = shapeLayer;
     }
 
@@ -3156,6 +3488,11 @@ static inline BOOL stage_manager_enabled(void)
     {
         TRACE("win %p/%p size (%g,%g)\n", self.hwnd, self, proposedSize.width, proposedSize.height);
 
+        /* The Win32 frame stays as it is; the content is scaled to whatever
+           AppKit offers. */
+        if (wantsNativeFullScreen)
+            return proposedSize;
+
         macdrv_query* query = macdrv_create_query();
         query->type = QUERY_MIN_MAX_INFO;
         query->window = [self retain];
@@ -3189,6 +3526,17 @@ static inline BOOL stage_manager_enabled(void)
             keyLostToUndoneMinimize = nil;
             if (handedOn) return;
         }
+
+        /* The user brought back a window Win32 minimized while it stayed in
+           its full-screen space. */
+        if (minimizedInSpace)
+        {
+            minimizedInSpace = FALSE;
+            [self postDidUnminimizeEvent];
+        }
+
+        [controller updateImplicitCursorClip];
+        [controller updateFullscreenPresentation:[NSApp isActive]];
 
         if (causing_becomeKeyWindow) return;
         /* AppKit makes a window key when it ends a restore that Windows asked
@@ -3260,17 +3608,45 @@ static inline BOOL stage_manager_enabled(void)
     {
         TRACE("win %p/%p\n", self.hwnd, self);
 
+        [[WineApplicationController sharedController] updateFullscreenPresentation:[NSApp isActive]];
+        [[WineApplicationController sharedController] performSelector:@selector(updateImplicitCursorClip)
+                                                           withObject:nil afterDelay:0];
         enteringFullScreen = FALSE;
         enteredFullScreenTime = [[NSProcessInfo processInfo] systemUptime];
+        if (inAutoFullScreen)
+        {
+            [self updateFullScreenContentTransform];
+            if (!self.noForeground && !self.disabled && !pendingOrderOut)
+                [self makeFocused:YES];
+        }
         if (pendingOrderOut)
             [self doOrderOut];
+        else if (inAutoFullScreen)
+            [self updateNativeFullScreen];
     }
 
     - (void) windowDidExitFullScreen:(NSNotification*)notification
     {
         TRACE("win %p/%p\n", self.hwnd, self);
 
+        [[WineApplicationController sharedController] performSelector:@selector(updateImplicitCursorClip)
+                                                           withObject:nil afterDelay:0];
         exitingFullScreen = FALSE;
+        if (inAutoFullScreen)
+        {
+            /* Back to the frame Win32 has set meanwhile; it never saw the
+               full-screen one. */
+            inAutoFullScreen = FALSE;
+            [self updateFullScreenContentTransform];
+            [self setFrameAndWineFrame:fullScreenWineFrame];
+            [self windowDidResize:nil skipSizeMove:TRUE];
+            if (pendingOrderOut)
+                [self doOrderOut];
+            else
+                [self updateNativeFullScreen];
+            [[WineApplicationController sharedController] adjustWindowLevels];
+            return;
+        }
         [self setFrameAndWineFrame:nonFullscreenFrame];
         [self windowDidResize:nil];
         /* AppKit dropped the full-screen presentation options, bit included. */
@@ -3285,6 +3661,14 @@ static inline BOOL stage_manager_enabled(void)
 
         enteringFullScreen = FALSE;
         enteredFullScreenTime = 0;
+        if (inAutoFullScreen)
+        {
+            /* Don't try again until Win32 changes its mind. */
+            inAutoFullScreen = FALSE;
+            suppressAutoFullScreen = TRUE;
+            [self updateFullScreenContentTransform];
+            [self setFrameAndWineFrame:fullScreenWineFrame];
+        }
         if (pendingOrderOut)
             [self doOrderOut];
     }
@@ -3374,6 +3758,15 @@ static inline BOOL stage_manager_enabled(void)
 
         if (ignore_windowResize || exitingFullScreen) return;
 
+        /* AppKit's full-screen frame is not reported to Win32, which keeps
+           the frame it set; the content is scaled instead. */
+        if (inAutoFullScreen)
+        {
+            [self updateFullScreenContentTransform];
+            [[[self contentView] inputContext] invalidateCharacterCoordinates];
+            return;
+        }
+
         if ([self preventResizing])
         {
             NSRect contentRect = [self contentRectForFrameRect:frame];
@@ -3447,10 +3840,20 @@ static inline BOOL stage_manager_enabled(void)
     }
 
     /* The controller leaves the options alone in native full screen, so the
-       bit has to be part of what AppKit applies on entry. */
+       bit has to be part of what AppKit applies on entry.  A Windows program
+       in exclusive full screen owns the whole screen: in the space we entered
+       for it, also keep the menu bar and the Dock from sliding in when the
+       cursor reaches the top or bottom edge, which on Windows does nothing
+       and here covered the game and took its clicks.  A space the user
+       entered with the green button keeps AppKit's behaviour. */
     - (NSApplicationPresentationOptions) window:(NSWindow*)window
                  willUseFullScreenPresentationOptions:(NSApplicationPresentationOptions)proposedOptions
     {
+        if (wantsNativeFullScreen)
+        {
+            proposedOptions &= ~(NSApplicationPresentationAutoHideDock | NSApplicationPresentationAutoHideMenuBar);
+            proposedOptions |= NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
+        }
         return proposedOptions | NSApplicationPresentationDisableCursorLocationAssistance;
     }
 
@@ -3458,8 +3861,13 @@ static inline BOOL stage_manager_enabled(void)
     {
         TRACE("win %p/%p\n", self.hwnd, self);
 
-        enteringFullScreen = TRUE;
         nonFullscreenFrame = self.wine_fractionalFrame;
+        if (wantsNativeFullScreen && !inAutoFullScreen)
+        {
+            fullScreenWineFrame = nonFullscreenFrame;
+            inAutoFullScreen = TRUE;
+        }
+        enteringFullScreen = TRUE;
     }
 
     - (void) windowWillExitFullScreen:(NSNotification*)notification
@@ -3467,6 +3875,14 @@ static inline BOOL stage_manager_enabled(void)
         TRACE("win %p/%p\n", self.hwnd, self);
 
         exitingFullScreen = TRUE;
+        if (inAutoFullScreen)
+        {
+            /* The user left the space while Win32 still covers the screen:
+               stay out until Win32 changes its mind. */
+            if (wantsNativeFullScreen)
+                suppressAutoFullScreen = TRUE;
+            return;
+        }
         [self postWindowFrameChanged:nonFullscreenFrame fullscreen:FALSE resizing:FALSE skipSizeMove:FALSE];
     }
 
@@ -4072,6 +4488,24 @@ void macdrv_set_window_mask(WineWindow *window, CGRect rect)
 }
 
 /***********************************************************************
+ *              macdrv_set_window_native_fullscreen
+ *
+ * Asks for the window to enter (or leave) a native full-screen space.  The
+ * transition is asynchronous: this never waits for the main thread.
+ */
+void macdrv_set_window_native_fullscreen(WineWindow *window, int enable)
+{
+@autoreleasepool
+{
+    BOOL want = enable != 0;
+
+    OnMainThreadAsync(^{
+        [window setWantsNativeFullScreen:want];
+    });
+}
+}
+
+/***********************************************************************
  *              macdrv_give_cocoa_window_focus
  *
  * Makes the Cocoa window "key" (gives it keyboard focus).  This also
@@ -4626,7 +5060,17 @@ void macdrv_set_view_backing_size(WineContentView *view, const int backing_size[
 void macdrv_set_view_d3dmetal_client_surface(WineContentView *view, void *client_surface)
 {
     if ([view isKindOfClass:[WineContentView class]])
+    {
         view->d3dmetal_client_surface = client_surface;
+        if (client_surface)
+        {
+            OnMainThreadAsync(^{
+                WineWindow* window = (WineWindow*)[view window];
+                if ([window isKindOfClass:[WineWindow class]])
+                    [window acceleratedContentDidAppear];
+            });
+        }
+    }
 }
 
 /***********************************************************************

@@ -75,6 +75,18 @@ enum {
     GL_SURFACE_BEHIND,
 };
 
+/* How a full-screen Windows program is presented (FullscreenMode). */
+enum {
+    /* Display mode changes are emulated, and a borderless window covering
+       its screen enters a native macOS full-screen space. */
+    FULLSCREEN_MODE_NATIVE,
+    /* Display mode changes are emulated; a covering window stays a borderless
+       window over the desktop, with the Dock and menu bar hidden. */
+    FULLSCREEN_MODE_BORDERLESS,
+    /* Display mode changes switch the hardware mode and capture the displays. */
+    FULLSCREEN_MODE_LEGACY,
+};
+
 enum {
     MACDRV_HOTKEY_SUCCESS,
     MACDRV_HOTKEY_ALREADY_REGISTERED,
@@ -106,6 +118,7 @@ struct macdrv_query;
 /* main */
 extern int topmost_float_inactive;
 extern bool capture_displays_for_fullscreen;
+extern int fullscreen_mode;
 extern bool left_option_is_alt;
 extern bool right_option_is_alt;
 extern bool left_command_is_ctrl;
@@ -466,6 +479,7 @@ extern void macdrv_set_window_shape(WineWindow *window, const CGRect *rects, int
 extern void macdrv_set_window_alpha(WineWindow *window, CGFloat alpha);
 extern void macdrv_window_use_per_pixel_alpha(WineWindow *window, bool use_per_pixel_alpha);
 extern void macdrv_set_window_mask(WineWindow *window, CGRect rect);
+extern void macdrv_set_window_native_fullscreen(WineWindow *window, int enable);
 extern void macdrv_give_cocoa_window_focus(WineWindow *window, bool activate);
 extern void macdrv_set_window_min_max_sizes(WineWindow *window, CGSize min_size, CGSize max_size);
 extern WineContentView *macdrv_create_view(CGRect rect);

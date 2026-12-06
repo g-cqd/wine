@@ -1157,6 +1157,13 @@ static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
         sigfillset( &set );
         for (;;) sigsuspend( &set );
     }
+#if defined(__APPLE__) && defined(__x86_64__)
+    {
+        extern int macos_shared_gs;
+        if (macos_shared_gs)
+            __asm__ volatile ("movq %0,%%gs:%c1" :: "r" (NULL), "n" (FIELD_OFFSET(TEB, Peb)));
+    }
+#endif
     pthread_exit( UIntToPtr(status) );
 }
 
@@ -2946,7 +2953,7 @@ NTSTATUS WINAPI NtGetNextThread( HANDLE process, HANDLE thread, ACCESS_MASK acce
     }
     SERVER_END_REQ;
 
-    *handle = ret_handle;
+    if (!ret) *handle = ret_handle;
     return ret;
 }
 

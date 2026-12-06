@@ -24,6 +24,7 @@
 #include "ntstatus.h"
 #include "windef.h"
 #include "winbase.h"
+#include "winreg.h"
 #include "ncrypt.h"
 #include "bcrypt.h"
 #include "wine/debug.h"
@@ -41,6 +42,9 @@ enum algid
     ECDSA_P256,
     ECDSA_P384,
     ECDSA_P521,
+    ECDH_P256,
+    ECDH_P384,
+    ECDH_P521,
 };
 
 enum object_type
@@ -69,6 +73,8 @@ struct key
     struct object     obj;
     enum algid        algid;
     BCRYPT_KEY_HANDLE handle;
+    WCHAR            *name;     /* name of a persisted key, or NULL */
+    BOOL              machine;  /* persisted for the machine, not the user */
 };
 
 struct provider
@@ -232,6 +238,30 @@ static struct key *create_key_object(enum algid algid, NCRYPT_PROV_HANDLE provid
                             sizeof(BCRYPT_ECDSA_ALGORITHM));
         break;
 
+    case ECDH_P256:
+        key->algid = ECDH_P256;
+        set_object_property(&key->obj, NCRYPT_ALGORITHM_PROPERTY, (BYTE *)BCRYPT_ECDH_P256_ALGORITHM,
+                            sizeof(BCRYPT_ECDH_P256_ALGORITHM));
+        set_object_property(&key->obj, NCRYPT_ALGORITHM_GROUP_PROPERTY, (BYTE *)BCRYPT_ECDH_ALGORITHM,
+                            sizeof(BCRYPT_ECDH_ALGORITHM));
+        break;
+
+    case ECDH_P384:
+        key->algid = ECDH_P384;
+        set_object_property(&key->obj, NCRYPT_ALGORITHM_PROPERTY, (BYTE *)BCRYPT_ECDH_P384_ALGORITHM,
+                            sizeof(BCRYPT_ECDH_P384_ALGORITHM));
+        set_object_property(&key->obj, NCRYPT_ALGORITHM_GROUP_PROPERTY, (BYTE *)BCRYPT_ECDH_ALGORITHM,
+                            sizeof(BCRYPT_ECDH_ALGORITHM));
+        break;
+
+    case ECDH_P521:
+        key->algid = ECDH_P521;
+        set_object_property(&key->obj, NCRYPT_ALGORITHM_PROPERTY, (BYTE *)BCRYPT_ECDH_P521_ALGORITHM,
+                            sizeof(BCRYPT_ECDH_P521_ALGORITHM));
+        set_object_property(&key->obj, NCRYPT_ALGORITHM_GROUP_PROPERTY, (BYTE *)BCRYPT_ECDH_ALGORITHM,
+                            sizeof(BCRYPT_ECDH_ALGORITHM));
+        break;
+
     default:
         ERR("Invalid algid %#x\n", algid);
         return NULL;
@@ -248,9 +278,116 @@ static struct key *create_key_object(enum algid algid, NCRYPT_PROV_HANDLE provid
     return key;
 }
 
+/* The elliptic curve algorithms, in the order of the index persisted keys are stored with. */
+static const struct ecc_alg
+{
+    enum algid        algid;
+    const WCHAR      *name;
+    BCRYPT_ALG_HANDLE handle;
+    DWORD             bits;
+}
+ecc_algs[] =
+{
+    { ECDSA_P256, BCRYPT_ECDSA_P256_ALGORITHM, BCRYPT_ECDSA_P256_ALG_HANDLE, 256 },
+    { ECDSA_P384, BCRYPT_ECDSA_P384_ALGORITHM, BCRYPT_ECDSA_P384_ALG_HANDLE, 384 },
+    { ECDSA_P521, BCRYPT_ECDSA_P521_ALGORITHM, BCRYPT_ECDSA_P521_ALG_HANDLE, 521 },
+    { ECDH_P256,  BCRYPT_ECDH_P256_ALGORITHM,  BCRYPT_ECDH_P256_ALG_HANDLE,  256 },
+    { ECDH_P384,  BCRYPT_ECDH_P384_ALGORITHM,  BCRYPT_ECDH_P384_ALG_HANDLE,  384 },
+    { ECDH_P521,  BCRYPT_ECDH_P521_ALGORITHM,  BCRYPT_ECDH_P521_ALG_HANDLE,  521 },
+};
+
+static const struct ecc_alg *find_ecc_alg_by_name(const WCHAR *name)
+{
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(ecc_algs); i++) if (!wcsicmp(name, ecc_algs[i].name)) return &ecc_algs[i];
+    return NULL;
+}
+
+static const struct ecc_alg *find_ecc_alg_by_id(enum algid algid)
+{
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(ecc_algs); i++) if (ecc_algs[i].algid == algid) return &ecc_algs[i];
+    return NULL;
+}
+
+/* free a key object whose BCrypt key was never created */
+static void free_partial_key(struct key *key)
+{
+    unsigned int i;
+
+    for (i = 0; i < key->obj.num_properties; i++)
+    {
+        if (!wcscmp(key->obj.properties[i].key, NCRYPT_PROVIDER_HANDLE_PROPERTY))
+            NCryptFreeObject(*(NCRYPT_HANDLE *)key->obj.properties[i].value);
+        free(key->obj.properties[i].key);
+        free(key->obj.properties[i].value);
+    }
+    free(key->obj.properties);
+    free(key->name);
+    free(key);
+}
+
+/* Persisted keys are kept in the registry, one REG_BINARY value per key name: a DWORD index into
+ * ecc_algs (or ~0u for RSA) followed by the private key blob. Windows protects the blob with DPAPI;
+ * here it is protected only by the access rights of the registry, like Wine's crypt32 key store. */
+static const WCHAR keys_path[] = L"Software\\Wine\\NCrypt\\Keys";
+#define PERSISTED_RSA ~0u
+
+static HKEY open_keys_root(BOOL machine, BOOL create)
+{
+    HKEY root = machine ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER, hkey;
+    LSTATUS ret = create ? RegCreateKeyExW(root, keys_path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &hkey, NULL)
+                         : RegOpenKeyExW(root, keys_path, 0, KEY_ALL_ACCESS, &hkey);
+    return ret ? NULL : hkey;
+}
+
+static BOOL persisted_key_exists(const WCHAR *name, BOOL machine)
+{
+    HKEY hkey = open_keys_root(machine, FALSE);
+    BOOL ret;
+
+    if (!hkey) return FALSE;
+    ret = !RegQueryValueExW(hkey, name, NULL, NULL, NULL, NULL);
+    RegCloseKey(hkey);
+    return ret;
+}
+
+static SECURITY_STATUS persist_key(struct key *key)
+{
+    const struct ecc_alg *ecc = find_ecc_alg_by_id(key->algid);
+    const WCHAR *type = ecc ? BCRYPT_ECCPRIVATE_BLOB : BCRYPT_RSAFULLPRIVATE_BLOB;
+    DWORD index = ecc ? ecc - ecc_algs : PERSISTED_RSA, size;
+    SECURITY_STATUS ret;
+    NTSTATUS status;
+    BYTE *data;
+    HKEY hkey;
+
+    if (!ecc && key->algid != RSA) return NTE_NOT_SUPPORTED;
+    if ((status = BCryptExportKey(key->handle, NULL, type, NULL, 0, &size, 0))) return map_ntstatus(status);
+    if (!(data = malloc(sizeof(index) + size))) return NTE_NO_MEMORY;
+    memcpy(data, &index, sizeof(index));
+    if ((status = BCryptExportKey(key->handle, NULL, type, data + sizeof(index), size, &size, 0)))
+    {
+        free(data);
+        return map_ntstatus(status);
+    }
+    if (!(hkey = open_keys_root(key->machine, TRUE))) ret = NTE_PERM;
+    else
+    {
+        ret = RegSetValueExW(hkey, key->name, 0, REG_BINARY, data, sizeof(index) + size) ? NTE_PERM : ERROR_SUCCESS;
+        RegCloseKey(hkey);
+    }
+    SecureZeroMemory(data, sizeof(index) + size);
+    free(data);
+    return ret;
+}
+
 SECURITY_STATUS WINAPI NCryptCreatePersistedKey(NCRYPT_PROV_HANDLE provider, NCRYPT_KEY_HANDLE *handle,
                                                 const WCHAR *algid, const WCHAR *name, DWORD keyspec, DWORD flags)
 {
+    const struct ecc_alg *ecc;
     struct key *key;
     DWORD bitlen;
     NTSTATUS status;
@@ -261,7 +398,8 @@ SECURITY_STATUS WINAPI NCryptCreatePersistedKey(NCRYPT_PROV_HANDLE provider, NCR
 
     if (!provider) return NTE_INVALID_HANDLE;
     if (!algid) return HRESULT_FROM_WIN32(RPC_X_NULL_REF_POINTER);
-    if (name) FIXME("Persistent keys are not supported\n");
+    if (name && !(flags & NCRYPT_OVERWRITE_KEY_FLAG) && persisted_key_exists(name, !!(flags & NCRYPT_MACHINE_KEY_FLAG)))
+        return NTE_EXISTS;
 
     if (!wcsicmp(algid, BCRYPT_RSA_ALGORITHM))
     {
@@ -269,23 +407,11 @@ SECURITY_STATUS WINAPI NCryptCreatePersistedKey(NCRYPT_PROV_HANDLE provider, NCR
         alg = BCRYPT_RSA_ALG_HANDLE;
         bitlen = 1024;
     }
-    else if (!wcsicmp(algid, BCRYPT_ECDSA_P256_ALGORITHM))
+    else if ((ecc = find_ecc_alg_by_name(algid)))
     {
-        if (!(key = create_key_object(ECDSA_P256, provider))) return NTE_NO_MEMORY;
-        alg = BCRYPT_ECDSA_P256_ALG_HANDLE;
-        bitlen = 256;
-    }
-    else if (!wcsicmp(algid, BCRYPT_ECDSA_P384_ALGORITHM))
-    {
-        if (!(key = create_key_object(ECDSA_P384, provider))) return NTE_NO_MEMORY;
-        alg = BCRYPT_ECDSA_P384_ALG_HANDLE;
-        bitlen = 384;
-    }
-    else if (!wcsicmp(algid, BCRYPT_ECDSA_P521_ALGORITHM))
-    {
-        if (!(key = create_key_object(ECDSA_P521, provider))) return NTE_NO_MEMORY;
-        alg = BCRYPT_ECDSA_P521_ALG_HANDLE;
-        bitlen = 521;
+        if (!(key = create_key_object(ecc->algid, provider))) return NTE_NO_MEMORY;
+        alg = ecc->handle;
+        bitlen = ecc->bits;
     }
     else
     {
@@ -295,12 +421,21 @@ SECURITY_STATUS WINAPI NCryptCreatePersistedKey(NCRYPT_PROV_HANDLE provider, NCR
 
     if ((status = BCryptGenerateKeyPair(alg, &key->handle, bitlen, 0)))
     {
-        free(key);
+        free_partial_key(key);
         return map_ntstatus(status);
     }
     set_object_property(&key->obj, NCRYPT_LENGTH_PROPERTY, (BYTE *)&bitlen, sizeof(bitlen));
     set_object_property(&key->obj, BCRYPT_PUBLIC_KEY_LENGTH, (BYTE *)&bitlen, sizeof(bitlen));
 
+    if (name)
+    {
+        if (!(key->name = wcsdup(name)))
+        {
+            NCryptFreeObject((NCRYPT_HANDLE)key);
+            return NTE_NO_MEMORY;
+        }
+        key->machine = !!(flags & NCRYPT_MACHINE_KEY_FLAG);
+    }
     *handle = (NCRYPT_KEY_HANDLE)key;
     return ERROR_SUCCESS;
 }
@@ -319,10 +454,20 @@ SECURITY_STATUS WINAPI NCryptDecrypt(NCRYPT_KEY_HANDLE handle, BYTE *input, DWOR
     return map_ntstatus(status);
 }
 
-SECURITY_STATUS WINAPI NCryptDeleteKey(NCRYPT_KEY_HANDLE key, DWORD flags)
+SECURITY_STATUS WINAPI NCryptDeleteKey(NCRYPT_KEY_HANDLE handle, DWORD flags)
 {
-    FIXME("(%#Ix, %#lx): stub\n", key, flags);
-    return NTE_NOT_SUPPORTED;
+    struct key *key = (struct key *)handle;
+    HKEY hkey;
+
+    TRACE("(%#Ix, %#lx)\n", handle, flags);
+
+    if (!key || key->obj.type != KEY) return NTE_INVALID_HANDLE;
+    if (key->name && (hkey = open_keys_root(key->machine, FALSE)))
+    {
+        RegDeleteValueW(hkey, key->name);
+        RegCloseKey(hkey);
+    }
+    return NCryptFreeObject(handle);
 }
 
 SECURITY_STATUS WINAPI NCryptEncrypt(NCRYPT_KEY_HANDLE handle, BYTE *input, DWORD insize, void *padding, BYTE *output,
@@ -385,6 +530,7 @@ SECURITY_STATUS WINAPI NCryptFinalizeKey(NCRYPT_KEY_HANDLE handle, DWORD flags)
         return map_ntstatus(status);
     }
 
+    if (key->name) return persist_key(key);
     return ERROR_SUCCESS;
 }
 
@@ -414,6 +560,7 @@ SECURITY_STATUS WINAPI NCryptFreeObject(NCRYPT_HANDLE handle)
     {
         struct key *key = (struct key *)object;
         if ((ret = map_ntstatus( BCryptDestroyKey(key->handle) ))) return ret;
+        free(key->name);
         break;
     }
     case PROVIDER:
@@ -627,11 +774,78 @@ BOOL WINAPI NCryptIsKeyHandle(NCRYPT_KEY_HANDLE hKey)
     return FALSE;
 }
 
-SECURITY_STATUS WINAPI NCryptOpenKey(NCRYPT_PROV_HANDLE provider, NCRYPT_KEY_HANDLE *key,
+SECURITY_STATUS WINAPI NCryptOpenKey(NCRYPT_PROV_HANDLE provider, NCRYPT_KEY_HANDLE *handle,
                                      const WCHAR *name, DWORD keyspec, DWORD flags)
 {
-    FIXME("(%#Ix, %p, %s, %#lx, %#lx): stub\n", provider, key, wine_dbgstr_w(name), keyspec, flags);
-    return NTE_NOT_SUPPORTED;
+    BOOL machine = !!(flags & NCRYPT_MACHINE_KEY_FLAG);
+    DWORD type, size = 0, index, bitlen;
+    struct key *key;
+    NTSTATUS status;
+    BYTE *data;
+    HKEY hkey;
+
+    TRACE("(%#Ix, %p, %s, %#lx, %#lx)\n", provider, handle, wine_dbgstr_w(name), keyspec, flags);
+
+    if (!provider) return NTE_INVALID_HANDLE;
+    if (!handle || !name) return NTE_INVALID_PARAMETER;
+    if (!(hkey = open_keys_root(machine, FALSE))) return NTE_BAD_KEYSET;
+    if (RegQueryValueExW(hkey, name, NULL, &type, NULL, &size) || type != REG_BINARY || size <= sizeof(index))
+    {
+        RegCloseKey(hkey);
+        return NTE_BAD_KEYSET;
+    }
+    if (!(data = malloc(size)))
+    {
+        RegCloseKey(hkey);
+        return NTE_NO_MEMORY;
+    }
+    if (RegQueryValueExW(hkey, name, NULL, NULL, data, &size)) size = 0;
+    RegCloseKey(hkey);
+    if (size <= sizeof(index)) goto bad;
+    memcpy(&index, data, sizeof(index));
+
+    if (index == PERSISTED_RSA)
+    {
+        BCRYPT_RSAKEY_BLOB *blob = (BCRYPT_RSAKEY_BLOB *)(data + sizeof(index));
+
+        if (size - sizeof(index) < sizeof(*blob) || !(key = create_key_object(RSA, provider))) goto bad;
+        bitlen = blob->BitLength;
+        status = BCryptImportKeyPair(BCRYPT_RSA_ALG_HANDLE, NULL, BCRYPT_RSAFULLPRIVATE_BLOB, &key->handle,
+                                     data + sizeof(index), size - sizeof(index), 0);
+    }
+    else if (index < ARRAY_SIZE(ecc_algs))
+    {
+        if (!(key = create_key_object(ecc_algs[index].algid, provider))) goto bad;
+        bitlen = ecc_algs[index].bits;
+        status = BCryptImportKeyPair(ecc_algs[index].handle, NULL, BCRYPT_ECCPRIVATE_BLOB, &key->handle,
+                                     data + sizeof(index), size - sizeof(index), 0);
+    }
+    else goto bad;
+
+    SecureZeroMemory(data, size);
+    free(data);
+    if (status)
+    {
+        WARN("Error importing persisted key %s: %#lx\n", wine_dbgstr_w(name), status);
+        free_partial_key(key);
+        return map_ntstatus(status);
+    }
+    set_object_property(&key->obj, NCRYPT_LENGTH_PROPERTY, (BYTE *)&bitlen, sizeof(bitlen));
+    set_object_property(&key->obj, BCRYPT_PUBLIC_KEY_LENGTH, (BYTE *)&bitlen, sizeof(bitlen));
+    if (!(key->name = wcsdup(name)))
+    {
+        NCryptFreeObject((NCRYPT_HANDLE)key);
+        return NTE_NO_MEMORY;
+    }
+    key->machine = machine;
+    *handle = (NCRYPT_KEY_HANDLE)key;
+    return ERROR_SUCCESS;
+
+bad:
+    WARN("Unreadable persisted key %s\n", wine_dbgstr_w(name));
+    SecureZeroMemory(data, size);
+    free(data);
+    return NTE_BAD_KEYSET;
 }
 
 SECURITY_STATUS WINAPI NCryptOpenStorageProvider(NCRYPT_PROV_HANDLE *handle, const WCHAR *name, DWORD flags)

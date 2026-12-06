@@ -88,6 +88,12 @@ static struct macdrv_window_features get_cocoa_window_features(struct macdrv_win
     if (ex_style & WS_EX_NOACTIVATE) wf.prevents_app_activation = TRUE;
     if (EqualRect(&data->rects.window, &data->rects.visible)) return wf;
 
+    /* A top-level window whose client area fills its monitor, with its caption and borders placed off screen,
+     * is how many games present "full screen" with a decorated window; on Windows nothing of the frame shows.
+     * A Cocoa title bar would make AppKit keep the window below the menu bar, shifting the content (and every
+     * click) down and showing the desktop under it, and keep it out of a native full-screen space. */
+    if (data->covers_monitor && !(style & WS_CHILD)) return wf;
+
     return get_window_features_for_style(style, ex_style, data->shaped);
 }
 
@@ -2979,6 +2985,19 @@ UINT macdrv_ShowWindow(HWND hwnd, INT cmd, RECT *rect, UINT swp)
     if (!macdrv_get_cocoa_window_frame(data->cocoa_window, &frame)) goto done;
     *rect = rect_from_cgrect(frame);
     *rect = window_rect_from_visible(&data->rects, *rect);
+    /* The frame is in raw (monitor) pixels; win32u passes the rect on to NtUserSetWindowPos in the window's
+       coordinates.  Unconverted, a DPI-unaware program restored from minimized on a Retina display got a
+       window twice the size of the screen (5120x2880 read as 2560x1440 units, scaled up again). */
+    {
+        UINT raw_dpi = NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI), dpi = NtUserGetDpiForWindow(hwnd);
+        if (raw_dpi && dpi && raw_dpi != dpi)
+        {
+            rect->left = (LONG)((LONGLONG)rect->left * dpi / raw_dpi);
+            rect->top = (LONG)((LONGLONG)rect->top * dpi / raw_dpi);
+            rect->right = (LONG)((LONGLONG)rect->right * dpi / raw_dpi);
+            rect->bottom = (LONG)((LONGLONG)rect->bottom * dpi / raw_dpi);
+        }
+    }
     TRACE("rect %s -> %s\n", wine_dbgstr_cgrect(frame), wine_dbgstr_rect(rect));
     swp &= ~(SWP_NOMOVE | SWP_NOCLIENTMOVE | SWP_NOSIZE | SWP_NOCLIENTSIZE);
 
@@ -3286,6 +3305,34 @@ static void update_child_rects(HWND toplevel, UINT dpi)
 
 
 /***********************************************************************
+ *              wants_native_fullscreen
+ *
+ * Whether a window should be presented in a native macOS full-screen space:
+ * an unowned, unminimized top-level window without a title bar that covers
+ * its monitor, as a game does in exclusive full-screen mode.  Visibility is
+ * left to the Cocoa side, which enters the space once the window is ordered
+ * in, so that hiding and showing the window doesn't flip the request.
+ */
+static BOOL wants_native_fullscreen(struct macdrv_win_data *data, BOOL fullscreen, DWORD style)
+{
+    DWORD ex_style;
+
+    if (fullscreen_mode != FULLSCREEN_MODE_NATIVE) return FALSE;
+    /* A game minimizes itself when it loses focus: it keeps its space (see -[WineWindow
+       setMacDrvState:]), rather than leaving and re-entering it on every focus change. */
+    if (style & WS_MINIMIZE) return data->native_fullscreen;
+    if (!fullscreen || (style & WS_CHILD)) return FALSE;
+    if (data->hwnd == NtUserGetDesktopWindow()) return FALSE;
+    if (NtUserGetWindowRelative(data->hwnd, GW_OWNER)) return FALSE;
+
+    ex_style = NtUserGetWindowLongW(data->hwnd, GWL_EXSTYLE);
+    if (ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED)) return FALSE;
+
+    return !get_cocoa_window_features(data, style, ex_style).title_bar;
+}
+
+
+/***********************************************************************
  *              WindowPosChanged   (MACDRV.@)
  */
 void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
@@ -3307,6 +3354,7 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
     data->rects = *new_rects;
     rescaled = data->cocoa_window && data->rects_dpi != dpi;
     data->rects_dpi = dpi;
+    data->covers_monitor = fullscreen && !EqualRect(&new_rects->window, &new_rects->visible);
 
     TRACE("win %p/%p new_rects %s style %08x flags %08x surface %p\n", hwnd, data->cocoa_window,
           debugstr_window_rects(new_rects), new_style, swp_flags, surface);
@@ -3350,6 +3398,17 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
         CGRect rect = (fullscreen && get_fullscreen_content_rect(&data->rects, &content)) ? cgrect_from_rect(content) : CGRectZero;
         macdrv_set_window_mask(data->cocoa_window, rect);
         data->fullscreen = fullscreen;
+    }
+
+    if (data->cocoa_window)
+    {
+        BOOL native_fullscreen = wants_native_fullscreen(data, fullscreen, new_style);
+        if (native_fullscreen != data->native_fullscreen)
+        {
+            TRACE("win %p/%p native fullscreen %d\n", hwnd, data->cocoa_window, native_fullscreen);
+            data->native_fullscreen = native_fullscreen;
+            macdrv_set_window_native_fullscreen(data->cocoa_window, native_fullscreen);
+        }
     }
 
 done:
@@ -3874,14 +3933,28 @@ struct dxmt_win_data
     WineWindow             *cocoa_window;
     WineContentView        *cocoa_view;         /* unused by the consumers, left NULL as on CrossOver */
     WineContentView        *client_cocoa_view;
-    struct macdrv_win_data *data;               /* not part of the DXMT layout */
+    RECT                    window_rect;
+    RECT                    whole_rect;
+    RECT                    client_rect;
+    int                     pixel_format;
+    COLORREF                color_key;
+    HANDLE                  drag_event;
+    unsigned int            on_screen : 1;
+    unsigned int            shaped : 1;
+    unsigned int            layered : 1;
+    unsigned int            ulw_layered : 1;
+    unsigned int            per_pixel_alpha : 1;
+    unsigned int            minimized : 1;
+    struct macdrv_win_data *data;               /* stored in CrossOver's padding[0] */
+    void                   *padding;
 };
 
-/* The consumers declare the first four fields and read them at these offsets. */
+/* CrossOver D3DMetal / DXMT / mtld3d window data layout (120 bytes on x86_64). */
 C_ASSERT(offsetof(struct dxmt_win_data, hwnd) == 0);
 C_ASSERT(offsetof(struct dxmt_win_data, cocoa_window) == 1 * sizeof(void *));
 C_ASSERT(offsetof(struct dxmt_win_data, cocoa_view) == 2 * sizeof(void *));
 C_ASSERT(offsetof(struct dxmt_win_data, client_cocoa_view) == 3 * sizeof(void *));
+C_ASSERT(sizeof(struct dxmt_win_data) == 120);
 
 static void cf_client_surface_release(CFAllocatorRef allocator, const void *client_surface)
 {
@@ -3944,6 +4017,16 @@ static struct dxmt_win_data *dxmt_get_win_data(HWND hwnd)
     ret->hwnd = data->hwnd;
     ret->cocoa_window = data->cocoa_window;
     ret->client_cocoa_view = surface->cocoa_view;
+    ret->window_rect = data->rects.window;
+    ret->whole_rect = data->rects.visible;
+    ret->client_rect = data->rects.client;
+    ret->drag_event = data->drag_event;
+    ret->on_screen = data->on_screen;
+    ret->shaped = data->shaped;
+    ret->layered = data->layered;
+    ret->ulw_layered = data->ulw_layered;
+    ret->per_pixel_alpha = data->per_pixel_alpha;
+    ret->minimized = data->minimized;
     ret->data = data;
     return ret;
 }
@@ -4094,6 +4177,162 @@ __attribute__((visibility("default"))) void macdrv_release_remote_metal_layer(Wi
     macdrv_destroy_swapchain(swapchain);
 }
 
+static LONG WINAPI d3dm_RegQueryValueExA(HKEY p1, LPCSTR p2, LPDWORD p3, LPDWORD p4, BYTE *p5, LPDWORD p6)
+{
+    LONG result = ERROR_FUNCTION_FAILED;
+    void *ret_ptr;
+    ULONG ret_len;
+    struct regqueryvalueexa_params params =
+    {
+        .dispatch = {.callback = regqueryvalueexa_callback},
+        .hkey = HandleToUlong(p1),
+        .name = (UINT_PTR)p2,
+        .reserved = (UINT_PTR)p3,
+        .type = (UINT_PTR)p4,
+        .data = (UINT_PTR)p5,
+        .count = (UINT_PTR)p6,
+        .result = (UINT_PTR)&result,
+    };
+    KeUserDispatchCallback(&params.dispatch, sizeof(params), &ret_ptr, &ret_len);
+    return result;
+}
+
+static LONG WINAPI d3dm_RegSetValueExA(HKEY p1, LPCSTR p2, DWORD p3, DWORD p4, const BYTE *p5, DWORD p6)
+{
+    LONG result = ERROR_FUNCTION_FAILED;
+    void *ret_ptr;
+    ULONG ret_len;
+    struct regsetvalueexa_params params =
+    {
+        .dispatch = {.callback = regsetvalueexa_callback},
+        .hkey = HandleToUlong(p1),
+        .name = (UINT_PTR)p2,
+        .reserved = p3,
+        .type = p4,
+        .data = (UINT_PTR)p5,
+        .count = p6,
+        .result = (UINT_PTR)&result,
+    };
+    KeUserDispatchCallback(&params.dispatch, sizeof(params), &ret_ptr, &ret_len);
+    return result;
+}
+
+static LONG WINAPI d3dm_RegOpenKeyExA(HKEY p1, LPCSTR p2, DWORD p3, DWORD p4, HKEY *p5)
+{
+    LONG result = ERROR_FUNCTION_FAILED;
+    void *ret_ptr;
+    ULONG ret_len;
+    struct regcreateopenkeyexa_params params =
+    {
+        .dispatch = {.callback = regcreateopenkeyexa_callback},
+        .create = 0,
+        .hkey = HandleToUlong(p1),
+        .name = (UINT_PTR)p2,
+        .options = p3,
+        .access = p4,
+        .retkey = (UINT_PTR)p5,
+        .result = (UINT_PTR)&result,
+    };
+    KeUserDispatchCallback(&params.dispatch, sizeof(params), &ret_ptr, &ret_len);
+    return result;
+}
+
+static LONG WINAPI d3dm_RegCreateKeyExA(HKEY p1, LPCSTR p2, DWORD p3, LPSTR p4, DWORD p5, DWORD p6,
+                                        LPSECURITY_ATTRIBUTES p7, HKEY *p8, LPDWORD p9)
+{
+    LONG result = ERROR_FUNCTION_FAILED;
+    void *ret_ptr;
+    ULONG ret_len;
+    struct regcreateopenkeyexa_params params =
+    {
+        .dispatch = {.callback = regcreateopenkeyexa_callback},
+        .create = 1,
+        .hkey = HandleToUlong(p1),
+        .name = (UINT_PTR)p2,
+        .reserved = p3,
+        .class = (UINT_PTR)p4,
+        .options = p5,
+        .access = p6,
+        .security = (UINT_PTR)p7,
+        .retkey = (UINT_PTR)p8,
+        .disposition = (UINT_PTR)p9,
+        .result = (UINT_PTR)&result,
+    };
+    KeUserDispatchCallback(&params.dispatch, sizeof(params), &ret_ptr, &ret_len);
+    return result;
+}
+
+static LONG WINAPI d3dm_RegCloseKey(HKEY hkey)
+{
+    if (!hkey) return ERROR_INVALID_HANDLE;
+    if (hkey >= (HKEY)(UINT_PTR)0x80000000) return ERROR_SUCCESS;
+    return RtlNtStatusToDosError(NtClose(hkey));
+}
+
+static BOOL WINAPI d3dm_EnumDisplayMonitors(HDC h, LPRECT p2, MONITORENUMPROC p3, LPARAM p4)
+{
+    return NtUserEnumDisplayMonitors(h, p2, p3, p4);
+}
+
+static BOOL WINAPI d3dm_GetMonitorInfoA(HMONITOR monitor, LPMONITORINFO info)
+{
+    MONITORINFOEXW miW;
+    BOOL ret;
+
+    if (info->cbSize == sizeof(MONITORINFO)) return NtUserGetMonitorInfo(monitor, info);
+    if (info->cbSize != sizeof(MONITORINFOEXA)) return FALSE;
+
+    miW.cbSize = sizeof(miW);
+    ret = NtUserGetMonitorInfo(monitor, (MONITORINFO *)&miW);
+    if (ret)
+    {
+        MONITORINFOEXA *miA = (MONITORINFOEXA *)info;
+        ULONG size;
+        miA->rcMonitor = miW.rcMonitor;
+        miA->rcWork = miW.rcWork;
+        miA->dwFlags = miW.dwFlags;
+        RtlUnicodeToUTF8N(miA->szDevice, sizeof(miA->szDevice), &size, miW.szDevice, wcslen(miW.szDevice) * sizeof(WCHAR));
+        if (size < sizeof(miA->szDevice)) miA->szDevice[size] = 0;
+        else miA->szDevice[sizeof(miA->szDevice) - 1] = 0;
+    }
+    return ret;
+}
+
+static BOOL WINAPI d3dm_AdjustWindowRectEx(LPRECT p1, DWORD p2, BOOL p3, DWORD p4)
+{
+    return NtUserAdjustWindowRect(p1, p2, p3, p4, NtUserGetSystemDpiForProcess(NULL));
+}
+
+static LONG_PTR WINAPI d3dm_GetWindowLongPtrW(HWND h, int nIndex)
+{
+    return NtUserGetWindowLongPtrW(h, nIndex);
+}
+
+static BOOL WINAPI d3dm_GetWindowRect(HWND h, LPRECT rect)
+{
+    return NtUserGetWindowRect(h, rect, NtUserGetWinMonitorDpi(h, MDT_DEFAULT));
+}
+
+static BOOL WINAPI d3dm_MoveWindow(HWND h, int X, int Y, int nWidth, int nHeight, BOOL bRepaint)
+{
+    return NtUserMoveWindow(h, X, Y, nWidth, nHeight, bRepaint);
+}
+
+static BOOL WINAPI d3dm_SetWindowPos(HWND h, HWND h2, int x, int y, int cx, int cy, UINT flags)
+{
+    return NtUserSetWindowPos(h, h2, x, y, cx, cy, flags);
+}
+
+static INT WINAPI d3dm_GetSystemMetrics(INT index)
+{
+    return NtUserGetSystemMetrics(index);
+}
+
+static LONG_PTR WINAPI d3dm_SetWindowLongPtrW(HWND hwnd, INT offset, LONG_PTR newval)
+{
+    return NtUserSetWindowLongPtr(hwnd, offset, newval, FALSE);
+}
+
 struct macdrv_functions_table
 {
     void                   (*init_display_devices)(BOOL);
@@ -4106,14 +4345,26 @@ struct macdrv_functions_table
     CAMetalLayer          *(*view_get_metal_layer)(WineMetalView *);
     void                   (*view_release_metal_view)(WineMetalView *);
     void                   (*on_main_thread)(void *);
+    LONG          (WINAPI *RegQueryValueExA)(HKEY, LPCSTR, LPDWORD, LPDWORD, BYTE *, LPDWORD);
+    LONG          (WINAPI *RegSetValueExA)(HKEY, LPCSTR, DWORD, DWORD, const BYTE *, DWORD);
+    LONG          (WINAPI *RegOpenKeyExA)(HKEY, LPCSTR, DWORD, DWORD, HKEY *);
+    LONG          (WINAPI *RegCreateKeyExA)(HKEY, LPCSTR, DWORD, LPSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, HKEY *, LPDWORD);
+    LONG          (WINAPI *RegCloseKey)(HKEY);
+    BOOL          (WINAPI *EnumDisplayMonitors)(HDC, LPRECT, MONITORENUMPROC, LPARAM);
+    BOOL          (WINAPI *GetMonitorInfoA)(HMONITOR, LPMONITORINFO);
+    BOOL          (WINAPI *AdjustWindowRectEx)(LPRECT, DWORD, BOOL, DWORD);
+    LONG_PTR      (WINAPI *GetWindowLongPtrW)(HWND, int);
+    BOOL          (WINAPI *GetWindowRect)(HWND, LPRECT);
+    BOOL          (WINAPI *MoveWindow)(HWND, int, int, int, int, BOOL);
+    BOOL          (WINAPI *SetWindowPos)(HWND, HWND, int, int, int, int, UINT);
+    INT           (WINAPI *GetSystemMetrics)(INT);
+    LONG_PTR      (WINAPI *SetWindowLongPtrW)(HWND, INT, LONG_PTR);
 };
 
-/* The consumers declare these ten entries in this order and read nothing past
- * them. CrossOver's table has more entries after on_main_thread, which only
- * D3DMetal uses. */
+/* Full 24-entry CrossOver table (192 bytes): first 10 used by DXMT/mtld3d, entries 10..23 used by D3DMetal. */
 C_ASSERT(offsetof(struct macdrv_functions_table, get_win_data) == 1 * sizeof(void *));
 C_ASSERT(offsetof(struct macdrv_functions_table, on_main_thread) == 9 * sizeof(void *));
-C_ASSERT(sizeof(struct macdrv_functions_table) == 10 * sizeof(void *));
+C_ASSERT(sizeof(struct macdrv_functions_table) == 192);
 
 __attribute__((visibility("default"))) const struct macdrv_functions_table macdrv_functions =
 {
@@ -4127,4 +4378,18 @@ __attribute__((visibility("default"))) const struct macdrv_functions_table macdr
     macdrv_view_get_metal_layer,
     macdrv_view_release_metal_view,
     macdrv_run_on_main_thread,
+    d3dm_RegQueryValueExA,
+    d3dm_RegSetValueExA,
+    d3dm_RegOpenKeyExA,
+    d3dm_RegCreateKeyExA,
+    d3dm_RegCloseKey,
+    d3dm_EnumDisplayMonitors,
+    d3dm_GetMonitorInfoA,
+    d3dm_AdjustWindowRectEx,
+    d3dm_GetWindowLongPtrW,
+    d3dm_GetWindowRect,
+    d3dm_MoveWindow,
+    d3dm_SetWindowPos,
+    d3dm_GetSystemMetrics,
+    d3dm_SetWindowLongPtrW,
 };

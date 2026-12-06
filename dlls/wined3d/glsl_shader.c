@@ -11330,10 +11330,11 @@ static void shader_glsl_init_context_state(struct wined3d_context *context)
 
 static unsigned int shader_glsl_get_shader_model(const struct wined3d_gl_info *gl_info)
 {
+    /* CW HACK 23019: Do not require EXT_shader_integer_mix. Apple's GL doesn't expose it,
+     * and requiring it drops macOS OpenGL down to SM3 / D3D FL 9.3, breaking D3D10/10.1 apps. */
     BOOL shader_model_4 = gl_info->glsl_version >= MAKEDWORD_VERSION(1, 50)
             && gl_info->supported[ARB_SHADER_BIT_ENCODING]
-            && gl_info->supported[ARB_TEXTURE_SWIZZLE]
-            && gl_info->supported[EXT_SHADER_INTEGER_MIX];
+            && gl_info->supported[ARB_TEXTURE_SWIZZLE];
 
     if (shader_model_4
             && gl_info->supported[ARB_COMPUTE_SHADER]

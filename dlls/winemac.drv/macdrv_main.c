@@ -39,6 +39,7 @@ C_ASSERT(NUM_EVENT_TYPES <= sizeof(macdrv_event_mask) * 8);
 
 int topmost_float_inactive = TOPMOST_FLOAT_INACTIVE_NONFULLSCREEN;
 bool capture_displays_for_fullscreen = false;
+int fullscreen_mode = FULLSCREEN_MODE_NATIVE;
 bool allow_vsync = true;
 bool allow_set_gamma = true;
 bool left_option_is_alt = false;
@@ -62,6 +63,9 @@ bool enable_app_nap = false;
 pthread_key_t macdrv_thread_data_key = 0;
 UINT64 app_icon_callback = 0;
 UINT64 app_quit_request_callback = 0;
+UINT64 regcreateopenkeyexa_callback = 0;
+UINT64 regqueryvalueexa_callback = 0;
+UINT64 regsetvalueexa_callback = 0;
 
 CFDictionaryRef localized_strings;
 
@@ -400,6 +404,24 @@ static void setup_options(void)
 
     retina_on = retina_enabled;
 
+    /* Not per application either: the display modes every process of the
+       prefix sees come from this setting. */
+    if (!get_config_key(hkey, NULL, "FullscreenMode", buffer, sizeof(buffer)))
+    {
+        static const WCHAR legacyW[] = {'l','e','g','a','c','y',0};
+        static const WCHAR borderlessW[] = {'b','o','r','d','e','r','l','e','s','s',0};
+        if (!wcsicmp(buffer, legacyW))
+            fullscreen_mode = FULLSCREEN_MODE_LEGACY;
+        else if (!wcsicmp(buffer, borderlessW))
+            fullscreen_mode = FULLSCREEN_MODE_BORDERLESS;
+        else
+            fullscreen_mode = FULLSCREEN_MODE_NATIVE;
+    }
+
+    /* Emulated display modes never capture the displays. */
+    if (fullscreen_mode != FULLSCREEN_MODE_LEGACY)
+        capture_displays_for_fullscreen = false;
+
     if (appkey) NtClose(appkey);
     if (hkey) NtClose(hkey);
 }
@@ -452,6 +474,9 @@ static NTSTATUS macdrv_init(void *arg)
 
     app_icon_callback = params->app_icon_callback;
     app_quit_request_callback = params->app_quit_request_callback;
+    regcreateopenkeyexa_callback = params->regcreateopenkeyexa_callback;
+    regqueryvalueexa_callback = params->regqueryvalueexa_callback;
+    regsetvalueexa_callback = params->regsetvalueexa_callback;
 
     status = SessionGetInfo(callerSecuritySession, NULL, &attributes);
     if (status != noErr || !(attributes & sessionHasGraphicAccess))
@@ -647,12 +672,18 @@ static NTSTATUS wow64_init(void *arg)
         ULONG strings;
         UINT64 app_icon_callback;
         UINT64 app_quit_request_callback;
+        UINT64 regcreateopenkeyexa_callback;
+        UINT64 regqueryvalueexa_callback;
+        UINT64 regsetvalueexa_callback;
     } *params32 = arg;
     struct init_params params;
 
     params.strings = UlongToPtr(params32->strings);
     params.app_icon_callback = params32->app_icon_callback;
     params.app_quit_request_callback = params32->app_quit_request_callback;
+    params.regcreateopenkeyexa_callback = params32->regcreateopenkeyexa_callback;
+    params.regqueryvalueexa_callback = params32->regqueryvalueexa_callback;
+    params.regsetvalueexa_callback = params32->regsetvalueexa_callback;
     return macdrv_init(&params);
 }
 

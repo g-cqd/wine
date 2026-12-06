@@ -38,6 +38,8 @@
 #ifdef HAVE_LINK_H
 # include <link.h>
 #endif
+#include <time.h>
+#include <sched.h>
 #ifdef HAVE_MACHINE_SYSARCH_H
 # include <machine/sysarch.h>
 #endif
@@ -65,6 +67,7 @@
 #endif
 #ifdef __APPLE__
 # include <mach/mach.h>
+# include <mach/mach_vm.h>
 /* _thread_set_tsd_base is private API for setting GSBASE, added in macOS 10.12.
  * It's a small thunk that sets %eax, zeroes %esi, and does the syscall (which clobbers
  * %rcx and %r11).
@@ -73,6 +76,10 @@
  * Note that the dispatchers do the syscall directly to avoid using the stack.
  */
 extern void _thread_set_tsd_base(uint64_t);
+/* When non-zero (D3DMetal processes, where PE code makes direct calls into macOS dylibs
+ * without going through __wine_unix_call_dispatcher), keep GSBASE pointing at pthread_teb
+ * and mirror TEB Tib.Self/TLS/Peb there — matching CrossOver Wine 11.0. */
+int macos_shared_gs = 0;
 #endif
 
 #include "ntstatus.h"
@@ -86,6 +93,12 @@ extern void _thread_set_tsd_base(uint64_t);
 
 WINE_DEFAULT_DEBUG_CHANNEL(unwind);
 WINE_DECLARE_DEBUG_CHANNEL(seh);
+
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+/* CW Hack 24256: sysctl.proc_translated, cached at init because sysctlbyname is not signal-safe */
+static BOOL is_rosetta2;
+#endif
 
 #include "dwarf.h"
 
@@ -476,6 +489,10 @@ struct amd64_thread_data
     DWORD                 fs;            /* 0338 WOW TEB selector */
     DWORD                 mxcsr;         /* 033c Unix-side mxcsr register */
     char                  syscall_dispatch; /* 0340 */
+    DWORD                 tf_state;      /* 0344 private diagnostic carrier state */
+    DWORD                 tf_guest_flags; /* 0348 */
+    UINT64                tf_started;    /* 0350 */
+    UINT64                tf_steps;      /* 0358 */
 };
 
 C_ASSERT( sizeof(struct amd64_thread_data) <= sizeof(((struct teb_data *)0)->cpu_data) );
@@ -485,11 +502,73 @@ C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, ins
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, fs ) == 0x338 );
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, mxcsr ) == 0x33c );
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, syscall_dispatch ) == 0x340 );
+/* kernelbase reads these three raw to print them in the unhandled-exception crash block */
+C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, tf_state ) == 0x344 );
+C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, tf_guest_flags ) == 0x348 );
+C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, tf_steps ) == 0x358 );
+
+/* The return address of the Windows caller of the current syscall (the word at the saved rsp), 0 when unreadable.
+ * Used by the optional wine-trace lines in virtual.c. */
+ULONG_PTR syscall_caller_address(void)
+{
+    struct thread_data *data = get_thread_data();
+    struct syscall_frame *frame = data ? get_syscall_frame( data ) : NULL;
+    ULONG_PTR value = 0;
+
+    if (!frame || !frame->rsp || (frame->rsp & 7)) return 0;
+    __TRY
+    {
+        value = *(volatile ULONG_PTR *)frame->rsp;
+    }
+    __EXCEPT
+    {
+        value = 0;
+    }
+    __ENDTRY
+    return value;
+}
 
 static inline struct amd64_thread_data *amd64_thread_data( struct thread_data *data )
 {
     if (!data->teb) return NULL;
     return (struct amd64_thread_data *)get_teb_data( data )->cpu_data;
+}
+
+/* Initialized before signal handlers can inspect the diagnostic mode. */
+static BOOL tf_emulation;
+/* Artificial diagnostic budgets, overridable at init; 0 disables the respective limit. */
+static UINT64 tf_max_steps = 250000;        /* WINE_TF_MAX_STEPS */
+static UINT64 tf_max_ns = 5000000000;       /* WINE_TF_MAX_NS */
+static DWORD tf_guest_flags( DWORD physical );
+
+#ifdef __APPLE__
+/* Read a decimal budget once at init, like WINE_TF_EMULATION; unset or unparseable keeps the default. */
+static UINT64 tf_env_budget( const char *name, UINT64 def )
+{
+    const char *mode = getenv( name );
+    UINT64 limit = 0;
+    unsigned int digits = 0;
+
+    if (!mode) return def;
+    while (*mode >= '0' && *mode <= '9' && digits++ < 19)
+        limit = limit * 10 + *mode++ - '0';
+    if (*mode || !digits) return def;
+    return limit;
+}
+#endif
+
+static struct amd64_thread_data *tf_thread_data(void)
+{
+    struct thread_data *data;
+
+    if (!tf_emulation || !(data = get_thread_data())) return NULL;
+    return amd64_thread_data( data );
+}
+
+static void tf_reset_thread( struct amd64_thread_data *data )
+{
+    data->tf_state = data->tf_guest_flags = 0;
+    data->tf_started = data->tf_steps = 0;
 }
 
 static unsigned int frame_size;
@@ -752,7 +831,7 @@ static inline struct thread_data *init_handler( void *sigcontext )
     amd64_data->syscall_dispatch = 0; /* SYSCALL_DISPATCH_FILTER_ALLOW */
     if (fs32_sel) arch_prctl( ARCH_SET_FS, amd64_data->pthread_teb );
 #elif defined __APPLE__
-    _thread_set_tsd_base( (uint64_t)amd64_data->pthread_teb );
+    if (!macos_shared_gs) _thread_set_tsd_base( (uint64_t)amd64_data->pthread_teb );
 
     /* When in a syscall, CS will be the kernel's selector (0x07, SYSCALL_CS in xnu source)
      * instead of the user selector (cs64_sel: 0x2b, USER64_CS).
@@ -785,7 +864,12 @@ static inline void leave_handler( struct thread_data *data, ucontext_t *sigconte
 #elif defined __APPLE__
     if (!is_inside_signal_stack( data, (void *)RSP_sig(sigcontext )) &&
         !is_inside_syscall( data, RSP_sig(sigcontext )))
-        _thread_set_tsd_base( (uint64_t)data->teb );
+    {
+        if (macos_shared_gs)
+            __asm__ volatile ("movq %0,%%gs:0x30" :: "r" (data->teb));
+        else
+            _thread_set_tsd_base( (uint64_t)data->teb );
+    }
 #endif
     if (is_16bit( sigcontext )) return;
 #ifdef DS_sig
@@ -806,11 +890,34 @@ static inline void leave_handler( struct thread_data *data, ucontext_t *sigconte
  *
  * Set the register values from a sigcontext.
  */
+#ifdef __APPLE__
+/* WINE_RWX_WX_EMULATION sets the trap flag for the one store a page is open for. A context captured in that
+ * window (suspend, GetThreadContext, an exception raised by another signal) must not carry the flag: the guest
+ * would be handed a single-step it never asked for, and the trap-flag emulation would take it for the guest's own
+ * after SetThreadContext. Close the page and take our flag out. If the store has not run yet (the thread is
+ * still at the instruction that faulted) it runs again, faults again and opens a new window after the resume.
+ * If it has run, its step trap may already be pending: remember to swallow it. */
+static void wx_abandon_window( ucontext_t *ucontext )
+{
+    struct thread_data *td = get_thread_data();
+
+    if (!td->wx_page) return;
+    td->wx_swallow = ((void *)RIP_sig(ucontext) != td->wx_rip);
+    virtual_wx_step();
+    if (td->wx_tf) EFL_sig(ucontext) &= ~0x100;
+    td->wx_tf = FALSE;
+}
+#else
+#define wx_abandon_window(c) ((void)0)
+#endif
+
 static void save_context( struct thread_data *data, struct xcontext *xcontext,
                           const ucontext_t *sigcontext )
 {
     CONTEXT *context = &xcontext->c;
     struct amd64_thread_data *amd64_data = amd64_thread_data( data );
+
+    wx_abandon_window( (ucontext_t *)sigcontext );
 
     context->ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_SEGMENTS | CONTEXT_DEBUG_REGISTERS;
     context->Rax    = RAX_sig(sigcontext);
@@ -832,7 +939,7 @@ static void save_context( struct thread_data *data, struct xcontext *xcontext,
     context->Rip    = RIP_sig(sigcontext);
     context->SegCs  = CS_sig(sigcontext);
     context->SegFs  = FS_sig(sigcontext);
-    context->EFlags = EFL_sig(sigcontext);
+    context->EFlags = tf_guest_flags( EFL_sig(sigcontext) );
     context->SegDs  = ds64_sel;
     context->SegEs  = ds64_sel;
     context->SegGs  = ds64_sel;
@@ -902,15 +1009,219 @@ static void fixup_frame_fpu_state( struct syscall_frame *frame, const ucontext_t
 }
 
 
+/* Stop explicitly at the unsupported boundaries recognized by this finite decoder. */
+#define TF_CARRIER 1
+#define TF_BOUNDARY 2
+#define TF_EXPECT_BS 4
+#define TF_GUEST_BITS (0x100 | 0x10000)
+#define TF_STOP(reason) tf_stop( "TFEMU STOP " reason "\n", sizeof("TFEMU STOP " reason "\n") - 1 )
+
+static void DECLSPEC_NORETURN tf_stop( const char *message, size_t size )
+{
+    write( STDERR_FILENO, message, size );
+    _exit( 86 );
+}
+
+static void tf_budget(void)
+{
+    struct amd64_thread_data *data = tf_thread_data();
+    struct timespec now;
+    UINT64 ns;
+
+    if (!data) return;
+    if (clock_gettime( CLOCK_MONOTONIC, &now )) TF_STOP("clock-unavailable");
+    ns = (UINT64)now.tv_sec * 1000000000 + now.tv_nsec;
+    if (!data->tf_started) data->tf_started = ns;
+    ++data->tf_steps;
+    if (tf_max_steps && data->tf_steps > tf_max_steps) TF_STOP("instruction-budget");
+    if (tf_max_ns && ns - data->tf_started > tf_max_ns) TF_STOP("elapsed-budget");
+    if (peb->BeingDebugged) TF_STOP("debugger-unsupported");
+}
+
+static DWORD tf_guest_flags( DWORD physical )
+{
+    struct amd64_thread_data *data = tf_thread_data();
+    if (data && (data->tf_state & TF_CARRIER))
+        return (physical & ~TF_GUEST_BITS) | data->tf_guest_flags;
+    return physical;
+}
+
+static BYTE tf_code_byte( UINT64 rip, unsigned int offset )
+{
+    BYTE value;
+    if (offset >= 15 || rip >= 0x0000800000000000 - offset ||
+        !virtual_read_executable_byte( (void *)(rip + offset), &value ))
+        TF_STOP("instruction-fetch-fault-unsupported");
+    return value;
+}
+
+static BOOL tf_prefix( BYTE byte )
+{
+    return (byte >= 0x40 && byte <= 0x4f) || byte == 0x66 || byte == 0x67 ||
+           byte == 0xf0 || byte == 0xf2 || byte == 0xf3 || byte == 0x2e ||
+           byte == 0x36 || byte == 0x3e || byte == 0x26 || byte == 0x64 || byte == 0x65;
+}
+
+static BOOL tf_debug_event( CONTEXT *context, DWORD reason )
+{
+    struct amd64_thread_data *data = tf_thread_data();
+    if (!data) return FALSE;
+    /* Intel permits B0-B3 replacement; BS/BD/BT remain sticky until software clears them. */
+    data->dr6 = (data->dr6 & ~(UINT64)0xf) | reason;
+    context->Dr6 = data->dr6;
+    data->tf_state = 0;
+    return TRUE;
+}
+
+/* Returns TRUE for a real guest debug exception, leaving architectural RIP unchanged. */
+static BOOL tf_prepare( CONTEXT *context, BOOL completed )
+{
+    struct amd64_thread_data *data = tf_thread_data();
+    UINT64 addresses[4];
+    DWORD reason;
+    unsigned int i, j, length, width;
+    BYTE opcode, prefix;
+    UINT64 value, stack, mask;
+    BOOL old_tf, opsize16, rex_w;
+
+    if (!data) return FALSE;
+    addresses[0] = data->dr0;
+    addresses[1] = data->dr1;
+    addresses[2] = data->dr2;
+    addresses[3] = data->dr3;
+    if (completed)
+    {
+        context->EFlags &= ~0x10000;
+        if (data->tf_state & TF_EXPECT_BS) return tf_debug_event( context, 0x4000 );
+    }
+    while ((data->dr7 & 0xff) || (context->EFlags & 0x100))
+    {
+        tf_budget();
+        opcode = tf_code_byte( context->Rip, 0 );
+        if (context->SegCs != cs64_sel || (context->EFlags & (0x4000 | 0x3000)))
+            TF_STOP("mode-or-privilege-unsupported");
+        if (data->dr7 & 0x2000) TF_STOP("debug-general-detect-unsupported");
+        reason = 0;
+        for (i = 0; i < 4; ++i)
+        {
+            if (!((data->dr7 >> (2 * i)) & 3)) continue;
+            if ((data->dr7 >> (16 + 4 * i)) & 15) TF_STOP("non-execution-breakpoint-unsupported");
+            if (addresses[i] == context->Rip && !(context->EFlags & 0x10000)) reason |= 1 << i;
+        }
+        if (reason) return tf_debug_event( context, reason );
+        length = 1;
+        while (tf_prefix( opcode ))
+        {
+            if (length == 15) TF_STOP("instruction-length-unsupported");
+            opcode = tf_code_byte( context->Rip, length++ );
+        }
+        if (opcode == 0x8e && ((tf_code_byte( context->Rip, length ) >> 3) & 7) == 2)
+            TF_STOP("mov-ss-shadow-unsupported");
+        if (opcode == 0x17 || opcode == 0xcf || opcode == 0xcc || opcode == 0xcd || opcode == 0xce || opcode == 0xf1)
+            TF_STOP("control-or-exception-instruction-unsupported");
+        if (opcode == 0x0f && tf_code_byte( context->Rip, length ) == 0xb2)
+            TF_STOP("lss-shadow-unsupported");
+        if (opcode != 0x9c && opcode != 0x9d)
+        {
+            data->tf_guest_flags = context->EFlags & TF_GUEST_BITS;
+            data->tf_state = TF_CARRIER | ((context->EFlags & 0x100) ? TF_EXPECT_BS : 0);
+            return FALSE;
+        }
+        /* PUSHF/POPF accept prefixes, and obfuscated code emits them as padding, so the
+         * operand size has to be decoded rather than assumed.  In 64-bit mode these
+         * instructions default to a 64-bit operand size; only 66H changes that, selecting
+         * the 16-bit PUSHFW/POPFW forms.  Segment overrides, 67H and F2H/F3H have no
+         * architectural effect on a stack access here, and REX is absorbed by the default
+         * 64-bit size.  Only the REX that immediately precedes the opcode is effective.
+         * LOCK is #UD on these opcodes, and 66H with REX.W has conflicting documented
+         * precedence, so both keep stopping rather than guessing at the semantics. */
+        opsize16 = FALSE;
+        for (j = 0; j + 1 < length; ++j)
+        {
+            prefix = tf_code_byte( context->Rip, j );
+            if (prefix == 0xf0) TF_STOP("locked-flag-instruction-unsupported");
+            if (prefix == 0x66) opsize16 = TRUE;
+        }
+        prefix = length > 1 ? tf_code_byte( context->Rip, length - 2 ) : 0;
+        rex_w = (prefix >= 0x40 && prefix <= 0x4f) && (prefix & 8);
+        if (opsize16 && rex_w) TF_STOP("flag-operand-size-ambiguous-unsupported");
+        width = opsize16 ? 2 : 8;
+        mask = opsize16 ? 0x4dd5 : 0x244dd5;
+        old_tf = !!(context->EFlags & 0x100);
+        stack = context->Rsp;
+        if (opcode == 0x9c)
+        {
+            if (stack < width) TF_STOP("flag-stack-address-unsupported");
+            stack -= width;
+        }
+        if (stack >= 0x0000800000000000 - width ||
+            ((context->EFlags & 0x40000) && (stack & (width - 1))))
+            TF_STOP("flag-stack-address-unsupported");
+        if (opcode == 0x9c)
+        {
+            value = context->EFlags & ~(UINT64)(0x10000 | 0x20000);
+            if (virtual_uninterrupted_write_memory( (void *)stack, &value, width ))
+                TF_STOP("flag-stack-write-fault-unsupported");
+            context->Rsp = stack;
+        }
+        else
+        {
+            value = 0;
+            if (virtual_uninterrupted_read_memory( (void *)stack, &value, width ) != width)
+                TF_STOP("flag-stack-read-fault-unsupported");
+            if (value & 0x4000) TF_STOP("popfq-nt-unsupported");
+            /* CPL 3, IOPL 0: IF/IOPL/VM/VIF/VIP and reserved bits retain their values.
+             * POPFW leaves everything above bit 15 untouched. */
+            context->EFlags = ((context->EFlags & ~mask) | (value & mask)) | 2;
+            context->Rsp += width;
+        }
+        context->Rip += length;
+        context->EFlags &= ~0x10000;
+        if (old_tf) return tf_debug_event( context, 0x4000 );
+    }
+    data->tf_state = 0;
+    return FALSE;
+}
+
+static void tf_set_sigcontext( const CONTEXT *context, ucontext_t *sigcontext )
+{
+    struct amd64_thread_data *data = tf_thread_data();
+    set_sigcontext( context, sigcontext );
+    if (data && (data->tf_state & TF_CARRIER)) EFL_sig(sigcontext) |= 0x100;
+}
+
+static void tf_arm_frame( struct syscall_frame *frame, DWORD flags, const CONTEXT *context )
+{
+    struct amd64_thread_data *data = tf_thread_data();
+    DWORD guest;
+
+    if (!data) return;
+    guest = (flags & CONTEXT_CONTROL) ? context->EFlags : tf_guest_flags( frame->eflags );
+    data->tf_guest_flags = guest & TF_GUEST_BITS;
+    data->tf_state = 0;
+    frame->eflags = guest;
+    if ((data->dr7 & 0xff) || (guest & 0x100))
+    {
+        tf_budget();
+        data->tf_state = TF_CARRIER | TF_BOUNDARY;
+        frame->eflags |= 0x100;
+        frame->restore_flags |= CONTEXT_CONTROL;
+    }
+}
+
+static void setup_raise_exception( struct thread_data *data, ucontext_t *sigcontext,
+                                   EXCEPTION_RECORD *rec, struct xcontext *xcontext );
+
+
 /***********************************************************************
  *           restore_context
  *
  * Build a sigcontext from the register values.
  */
-static void restore_context( struct thread_data *data, const struct xcontext *xcontext,
+static void restore_context( struct thread_data *data, struct xcontext *xcontext,
                              ucontext_t *sigcontext )
 {
-    const CONTEXT *context = &xcontext->c;
+    CONTEXT *context = &xcontext->c;
     struct amd64_thread_data *amd64_data = amd64_thread_data( data );
 
     if (amd64_data)
@@ -922,7 +1233,14 @@ static void restore_context( struct thread_data *data, const struct xcontext *xc
         amd64_data->dr6 = context->Dr6;
         amd64_data->dr7 = context->Dr7;
     }
-    set_sigcontext( context, sigcontext );
+    if (tf_prepare( context, FALSE ))
+    {
+        EXCEPTION_RECORD rec = { .ExceptionCode = EXCEPTION_SINGLE_STEP,
+                                 .ExceptionAddress = (void *)context->Rip };
+        setup_raise_exception( data, sigcontext, &rec, xcontext );
+        return;
+    }
+    tf_set_sigcontext( context, sigcontext );
     if (FPU_sig(sigcontext)) memcpy( FPU_sig(sigcontext), &context->FltSave, sizeof(context->FltSave) );
     leave_handler( data, sigcontext );
 }
@@ -990,7 +1308,7 @@ NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
     else flags &= ~CONTEXT_XSTATE;
 
     /* debug registers require a server call */
-    if (self && (flags & CONTEXT_DEBUG_REGISTERS))
+    if (!tf_thread_data() && self && (flags & CONTEXT_DEBUG_REGISTERS))
         self = (amd64_data->dr0 == context->Dr0 &&
                 amd64_data->dr1 == context->Dr1 &&
                 amd64_data->dr2 == context->Dr2 &&
@@ -1003,18 +1321,23 @@ NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
         ret = set_thread_context( handle, context, &self, IMAGE_FILE_MACHINE_AMD64 );
 #ifdef __APPLE__
         if ((flags & CONTEXT_DEBUG_REGISTERS) && (ret == STATUS_UNSUCCESSFUL))
-            WARN_(seh)( "Setting debug registers is not supported under Rosetta\n" );
+        {
+            /* CW HACK 22131 */
+            WARN_(seh)( "Setting debug registers is not supported under Rosetta, faking success\n" );
+            ret = STATUS_SUCCESS;
+        }
 #endif
         if (ret || !self) return ret;
-        if (flags & CONTEXT_DEBUG_REGISTERS)
-        {
-            amd64_data->dr0 = context->Dr0;
-            amd64_data->dr1 = context->Dr1;
-            amd64_data->dr2 = context->Dr2;
-            amd64_data->dr3 = context->Dr3;
-            amd64_data->dr6 = context->Dr6;
-            amd64_data->dr7 = context->Dr7;
-        }
+    }
+    /* outside the server branch: with trap-flag emulation the thread keeps its debug registers itself */
+    if (flags & CONTEXT_DEBUG_REGISTERS)
+    {
+        amd64_data->dr0 = context->Dr0;
+        amd64_data->dr1 = context->Dr1;
+        amd64_data->dr2 = context->Dr2;
+        amd64_data->dr3 = context->Dr3;
+        amd64_data->dr6 = context->Dr6;
+        amd64_data->dr7 = context->Dr7;
     }
 
     if (flags & CONTEXT_INTEGER)
@@ -1060,6 +1383,7 @@ NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
     }
 
     frame->restore_flags |= flags & ~CONTEXT_INTEGER;
+    tf_arm_frame( frame, flags, context );
     return STATUS_SUCCESS;
 }
 
@@ -1079,7 +1403,7 @@ NTSTATUS WINAPI NtGetContextThread( HANDLE handle, CONTEXT *context )
     if (self && !frame) return STATUS_ACCESS_DENIED;
 
     /* debug registers require a server call */
-    if (needed_flags & CONTEXT_DEBUG_REGISTERS) self = FALSE;
+    if (!tf_thread_data() && (needed_flags & CONTEXT_DEBUG_REGISTERS)) self = FALSE;
 
     if (!self)
     {
@@ -1110,7 +1434,7 @@ NTSTATUS WINAPI NtGetContextThread( HANDLE handle, CONTEXT *context )
     {
         context->Rsp    = frame->rsp;
         context->Rip    = frame->rip;
-        context->EFlags = frame->eflags;
+        context->EFlags = tf_guest_flags( frame->eflags );
         context->SegCs  = cs64_sel;
         context->SegSs  = ds64_sel;
         context->ContextFlags |= CONTEXT_CONTROL;
@@ -1190,6 +1514,16 @@ NTSTATUS WINAPI NtGetContextThread( HANDLE handle, CONTEXT *context )
             /* copy_xstate may use avx in memcpy, restore xstate not to break the tests. */
             frame->restore_flags |= CONTEXT_XSTATE;
         }
+    }
+    if (tf_thread_data() && (needed_flags & CONTEXT_DEBUG_REGISTERS))
+    {
+        context->Dr0 = amd64_data->dr0;
+        context->Dr1 = amd64_data->dr1;
+        context->Dr2 = amd64_data->dr2;
+        context->Dr3 = amd64_data->dr3;
+        context->Dr6 = amd64_data->dr6;
+        context->Dr7 = amd64_data->dr7;
+        context->ContextFlags |= CONTEXT_DEBUG_REGISTERS;
     }
     /* update the cached version of the debug registers */
     if (needed_flags & CONTEXT_DEBUG_REGISTERS)
@@ -1484,6 +1818,14 @@ static void setup_raise_exception( struct thread_data *data, ucontext_t *sigcont
         R10_sig(sigcontext) = RIP_sig(sigcontext);
         RIP_sig(sigcontext) = (ULONG64)callback;
     }
+    if (tf_thread_data())
+    {
+        struct xcontext dispatch;
+        amd64_thread_data( data )->tf_state = 0;
+        save_context( data, &dispatch, sigcontext );
+        if (tf_prepare( &dispatch.c, FALSE )) TF_STOP("dispatcher-entry-breakpoint-unsupported");
+        tf_set_sigcontext( &dispatch.c, sigcontext );
+    }
     leave_handler( data, sigcontext );
 }
 
@@ -1643,12 +1985,17 @@ __ASM_GLOBAL_FUNC( call_user_mode_callback,
                    "movw %ax,%fs\n"
                    "1:\n\t"
 #elif defined __APPLE__
-                   "movq %rcx,%r10\n\t"
+                   "cmpl $0," __ASM_NAME("macos_shared_gs") "(%rip)\n\t"
+                   "jz 98f\n\t"
+                   "movq %r13,%gs:0x30\n\t"
+                   "jmp 99f\n"
+                   "98:\tmovq %rcx,%r10\n\t"
                    "movq %r13,%rdi\n\t"
                    "xorl %esi,%esi\n\t"
                    "movl $0x3000003,%eax\n\t"  /* _thread_set_tsd_base */
                    "syscall\n\t"
-                   "movq %r10,%rcx\n\t"
+                   "movq %r10,%rcx\n"
+                   "99:\n\t"
 #endif
                    "movq 0x330(%r13),%r10\n\t" /* amd64_thread_data()->instrumentation_callback */
                    "movq (%r10),%r10\n\t"
@@ -1869,12 +2216,13 @@ static void handle_syscall_opcode( ucontext_t *sigcontext, struct thread_data *d
     frame->restore_flags = 0;
     if (instrumentation_callback) frame->restore_flags |= RESTORE_FLAGS_INSTRUMENTATION;
     RCX_sig(sigcontext) = (ULONG_PTR)frame;
-    R11_sig(sigcontext) = frame->eflags;
+    R11_sig(sigcontext) = tf_guest_flags( frame->eflags );
     if (EFL_sig(sigcontext) & 0x100)
     {
         EFL_sig(sigcontext) &= ~0x100;  /* clear single-step flag */
         frame->restore_flags |= CONTEXT_CONTROL;
     }
+    EFL_sig(sigcontext) &= ~0x40400;  /* kernel FMASK: Wine C ABI runs with DF=0, AC=0 */
     RIP_sig(sigcontext) = (ULONG64)__wine_syscall_dispatcher_prolog_end_ptr;
     leave_handler( data, sigcontext );
 }
@@ -2271,11 +2619,339 @@ static inline BOOL check_invalid_gsbase( struct thread_data *data, ucontext_t *u
 }
 
 
+#ifdef __APPLE__
+/* CW Hack 24265 */
+extern void __restore_mxcsr_thunk(void);
+__ASM_GLOBAL_FUNC( __restore_mxcsr_thunk,
+                   "pushq %rcx\n\t"
+                   "movq %gs:0x30,%rcx\n\t"
+                   "ldmxcsr 0x33c(%rcx)\n\t"  /* amd64_thread_data()->mxcsr */
+                   "popq %rcx\n\t"
+                   "jmp " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_prolog_end") );
+
+static inline void check_rosetta_mxcsr( struct thread_data *data, ucontext_t *ucontext )
+{
+    if (is_rosetta2 && FPU_sig(ucontext) && amd64_thread_data( data ))
+    {
+        XMM_SAVE_AREA32 fpu;
+        unsigned int direct_mxcsr;
+        __asm__ volatile( "stmxcsr %0" : "=m" (direct_mxcsr) );
+        memcpy( &fpu, FPU_sig(ucontext), sizeof(fpu) );
+
+        if (direct_mxcsr != fpu.MxCsr)
+        {
+            fpu.MxCsr = direct_mxcsr;
+            memcpy( FPU_sig(ucontext), &fpu, sizeof(fpu) );
+
+            /* On the M3, Rosetta will restore mxcsr to the initial, incorrect
+               value from the sigcontext, even if we change it. So we jump to a
+               thunk that restores the value from amd64_thread_data. */
+            amd64_thread_data( data )->mxcsr = direct_mxcsr;
+            RIP_sig(ucontext) = (ULONG64)__restore_mxcsr_thunk;
+        }
+    }
+}
+#endif
+
 /**********************************************************************
  *		segv_handler
  *
  * Handler for SIGSEGV and related errors.
  */
+/* EA anti-cheat (Javelin) compatibility: between its self-decrypt dance
+ * (a deliberate execute fault on a read-only page of its preloader image)
+ * and its raw syscall probe, the loader resolves ntdll Zw stubs by name
+ * and reads and hashes their bytes -- choosing different names on every
+ * verification round, and running further rounds long after the first
+ * probe.  Wine's stubs have the same shape but differ in the syscall
+ * number and the tail, so the hash fails and the process aborts with
+ * E111000D ("Conflicting software detected!"), reported through a modal
+ * dialog that blocks the launch.  At the dance, rewrite every resolvable
+ * Zw stub with the byte-exact Windows 10 19045 stub (see
+ * eaac_patch_windows_zw_stubs).  Calls through the rewritten stubs keep
+ * working: with the KUSER_SHARED_DATA SystemCall flag set they branch
+ * to the int 0x2e instruction the Windows stub carries, and the segv
+ * handler dispatches through the syscall frame with the
+ * Windows number translated to the wine id; with the flag clear the
+ * stub's syscall raises SIGSYS and the sigsys wine-stub path applies
+ * the same translation. */
+static volatile BOOL eaac_stubs_patched;
+static volatile BOOL eaac_patch_done;
+static unsigned int eaac_xlat_fail_logged;
+
+/* Upper bound on how long a thread that faults while another thread is
+ * patching the stubs waits for the patch to finish (see the "patched ... in
+ * N us" trace for the patch's cost).  Wall-clock time on the monotonic clock,
+ * so it does not vary with scheduler latency or CPU load.  A waiter that
+ * times out runs on with unpatched stubs, so keep it well above the patch's
+ * cost. */
+#define EAAC_PATCH_WAIT_NS (10 * 1000000)  /* 10 ms */
+
+/* Read the monotonic clock in nanoseconds (async-signal-safe).  Returns FALSE
+ * if the clock is unavailable. */
+static BOOL eaac_monotonic_ns( UINT64 *ns )
+{
+    struct timespec now;
+
+    if (clock_gettime( CLOCK_MONOTONIC, &now )) return FALSE;
+    *ns = (UINT64)now.tv_sec * 1000000000 + now.tv_nsec;
+    return TRUE;
+}
+
+/* The patch fires only in the EA anti-cheat GameService process, identified by
+ * the file name of the process image.  The decision is taken once, in
+ * signal_init_process(), and cached: the signal handler only reads the flag.
+ * The built-in list holds the GameService alone.  The installer is
+ * deliberately not on it: the preloader self-check this exists for runs in
+ * the GameService.  WINE_EAAC_PATCH_EXES (a ';'-separated list of file names)
+ * adds more names.  Entries are not whitespace-trimmed, entries with a path
+ * never match, and non-ASCII names never match. */
+static const char eaac_patch_builtin_exes[] = "EAAntiCheat.GameService.exe;EAAntiCheat.GameServiceLauncher.exe";
+static char *eaac_patch_env_exes;  /* private copy of WINE_EAAC_PATCH_EXES */
+static BOOL eaac_patch_enabled;    /* default closed, set by eaac_patch_init_gate */
+
+/* Host page size for the patch path, cached by eaac_init_page_size: sysconf()
+ * is not async-signal-safe, so the handler only reads these.  The patch stays
+ * disabled unless the page size matches the 4 KiB granularity virtual.c tracks. */
+static UINT_PTR eaac_page_size = 0x1000;
+static BOOL eaac_page_size_ok;     /* default closed, set by eaac_init_page_size */
+
+#define EAAC_STUB_CELL_SIZE 32
+
+/* Called early from start_main_thread, before any signal handler is installed.
+ * Keeps a copy: the caller's string points into environ. */
+void eaac_patch_init_env( const char *exes )
+{
+    if (exes && *exes) eaac_patch_env_exes = strdup( exes );
+}
+
+/* whole-name, ASCII case-insensitive comparison of name[0..len) with a
+ * list entry of entry_len bytes */
+static BOOL eaac_name_equals( const WCHAR *name, size_t len, const char *entry, size_t entry_len )
+{
+    size_t i;
+
+    if (!entry_len || len != entry_len) return FALSE;
+    for (i = 0; i < len; i++)
+    {
+        WCHAR a = name[i];
+        unsigned char b = entry[i];
+
+        if (b >= 0x80 || a >= 0x80) return FALSE;
+        if (a >= 'A' && a <= 'Z') a += 'a' - 'A';
+        if (b >= 'A' && b <= 'Z') b += 'a' - 'A';
+        if (a != b) return FALSE;
+    }
+    return TRUE;
+}
+
+/* is name[0..len) one of the entries of a ';'-separated list?  Empty entries
+ * are ignored. */
+static BOOL eaac_name_in_list( const WCHAR *name, size_t len, const char *list )
+{
+    while (*list)
+    {
+        size_t entry_len = strcspn( list, ";" );
+
+        if (eaac_name_equals( name, len, list, entry_len )) return TRUE;
+        list += entry_len;
+        if (*list == ';') list++;
+    }
+    return FALSE;
+}
+
+/* Taken once, before the handlers exist.  Mprotecting a host page larger than
+ * wine's 4 KiB page_size would change the protections of neighbouring pages
+ * that virtual.c tracks individually, so any other size fails closed. */
+static void eaac_init_page_size(void)
+{
+    long size = sysconf( _SC_PAGESIZE );
+
+    eaac_page_size_ok = FALSE;
+    if (size < 0x1000 || (size & (size - 1)) || (SIZE_T)size != page_size)
+    {
+        ERR_(seh)( "host page size %#lx differs from wine's %#lx, Zw stub patch disabled\n",
+                   (unsigned long)size, (unsigned long)page_size );
+        return;
+    }
+    eaac_page_size = size;
+    eaac_page_size_ok = TRUE;
+    TRACE_(seh)( "Zw stub patch page size %#lx\n", (unsigned long)eaac_page_size );
+}
+
+/* Taken once, before the handlers exist; closed if the process parameters are
+ * missing.  No locks and no allocation, as is_quickenpatch. */
+static void eaac_patch_init_gate(void)
+{
+    const RTL_USER_PROCESS_PARAMETERS *params = peb ? peb->ProcessParameters : NULL;
+    const WCHAR *path, *name;
+    size_t len, i;
+
+    eaac_patch_enabled = FALSE;
+    if (!eaac_page_size_ok) return;
+    if (!params || !(path = params->ImagePathName.Buffer) || !params->ImagePathName.Length) return;
+    len = params->ImagePathName.Length / sizeof(WCHAR);
+
+    /* the file name is what follows the last separator */
+    name = path;
+    for (i = 0; i < len; i++)
+        if (path[i] == '\\' || path[i] == '/') name = path + i + 1;
+    len -= name - path;
+
+    eaac_patch_enabled = eaac_name_in_list( name, len, eaac_patch_builtin_exes ) ||
+                         (eaac_patch_env_exes && eaac_name_in_list( name, len, eaac_patch_env_exes ));
+
+    TRACE_(seh)( "Zw stub patch %s for image %s\n", eaac_patch_enabled ? "enabled" : "disabled",
+                 debugstr_wn( name, len ) );
+}
+
+/* Write the canonical 32-byte Windows stub image without an intermediate buffer.
+ * The tail (offsets 24, 16, 8) is written first, and the 8-byte opcode/syscall
+ * header is committed last with a single aligned 64-bit store so concurrent
+ * threads never observe a torn stub. */
+extern void write_windows_stub_image( BYTE *addr, unsigned int nr );
+__ASM_GLOBAL_FUNC( write_windows_stub_image,
+                   "movabsq $0x0000000000841f0f,%rax\n\t"
+                   "movq %rax,24(%rdi)\n\t"
+                   "movabsq $0xc32ecdc3050f0375,%rax\n\t"
+                   "movq %rax,16(%rdi)\n\t"
+                   "movabsq $0x017ffe03082504f6,%rax\n\t"
+                   "movq %rax,8(%rdi)\n\t"
+                   "movl %esi,%eax\n\t"
+                   "shlq $32,%rax\n\t"
+                   "movabsq $0x00000000b8d18b4c,%rdx\n\t"
+                   "orq %rdx,%rax\n\t"
+                   "movq %rax,(%rdi)\n\t"
+                   "ret" );
+
+/* Read the current host protection of one page, as PROT_* bits.  mach_vm_region
+ * returns the next mapped region when the address is unmapped and updates the
+ * address in place, so the result only counts if the returned region really
+ * contains the page.  Nothing here locks or allocates. */
+static BOOL eaac_query_page_prot( ULONG64 page, int *prot )
+{
+#ifdef __APPLE__
+    mach_vm_address_t addr = page;
+    mach_vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t obj = MACH_PORT_NULL;  /* VM_REGION_BASIC_INFO_64 returns a null object port */
+
+    if (mach_vm_region( mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
+                        (vm_region_info_t)&info, &count, &obj ) != KERN_SUCCESS) return FALSE;
+    if (addr > page || page - addr >= size) return FALSE;
+    *prot = 0;
+    if (info.protection & VM_PROT_READ) *prot |= PROT_READ;
+    if (info.protection & VM_PROT_WRITE) *prot |= PROT_WRITE;
+    if (info.protection & VM_PROT_EXECUTE) *prot |= PROT_EXEC;
+    return TRUE;
+#else
+    return FALSE;
+#endif
+}
+
+/* Make the target pages writable, write the full stub cell, and put every page
+ * back to the protection it had before.  The page size is the host page size
+ * cached at init (sysconf is not async-signal-safe); the patch is disabled
+ * unless it matches the 4 KiB granularity virtual.c tracks.  A page keeps the
+ * rights it had (other threads may be executing in it) and only gains write.
+ * If any protection cannot be read or changed, nothing is written.  The read
+ * and the restore are not atomic with virtual.c: a concurrent
+ * NtProtectVirtualMemory on the same page between them is undone. */
+static BOOL write_windows_stub( BYTE *addr, unsigned int nr )
+{
+    ULONG64 first, last;
+    int orig[2];
+    unsigned int i, count;
+
+    first = (ULONG64)addr & ~(eaac_page_size - 1);
+    last = ((ULONG64)addr + EAAC_STUB_CELL_SIZE - 1) & ~(eaac_page_size - 1);
+    count = (last - first) / eaac_page_size + 1;
+    if (count > ARRAY_SIZE(orig)) return FALSE;  /* cannot happen: the cell is 32 bytes */
+
+    /* the pages of a cell can lie in different regions: query each one */
+    for (i = 0; i < count; i++)
+    {
+        if (!eaac_query_page_prot( first + i * eaac_page_size, &orig[i] ))
+        {
+            ERR_(seh)( "stub patch: cannot read the protection of page %#llx\n",
+                       (unsigned long long)(first + i * eaac_page_size) );
+            return FALSE;
+        }
+    }
+
+    for (i = 0; i < count; i++)
+    {
+        if (orig[i] & PROT_WRITE) continue;
+        if (mprotect( (void *)(first + i * eaac_page_size), eaac_page_size, orig[i] | PROT_WRITE ))
+        {
+            ERR_(seh)( "stub patch: mprotect failed at page %#llx\n",
+                       (unsigned long long)(first + i * eaac_page_size) );
+            /* the pages before this one were made writable: put them back */
+            while (i--)
+            {
+                if (orig[i] & PROT_WRITE) continue;
+                if (mprotect( (void *)(first + i * eaac_page_size), eaac_page_size, orig[i] ))
+                    ERR_(seh)( "stub patch: restore mprotect failed at page %#llx\n",
+                               (unsigned long long)(first + i * eaac_page_size) );
+            }
+            return FALSE;
+        }
+    }
+
+    write_windows_stub_image( addr, nr );
+
+    for (i = 0; i < count; i++)
+    {
+        if (orig[i] & PROT_WRITE) continue;
+        if (mprotect( (void *)(first + i * eaac_page_size), eaac_page_size, orig[i] ))
+            ERR_(seh)( "stub patch: restore mprotect failed at page %#llx\n",
+                       (unsigned long long)(first + i * eaac_page_size) );
+    }
+    return TRUE;
+}
+
+/* the preloader's self-decrypt dance: an execute fault on a page that is
+ * mapped readable but not executable.  Wine code never fetches from such
+ * a page; JIT runtimes fault this way at worst, and the patch preserves
+ * semantics, so treating any such fault as the dance is safe. */
+static BOOL is_execute_fault_on_readable_page( int signal, siginfo_t *siginfo,
+                                               ucontext_t *ucontext )
+{
+#ifdef __APPLE__
+    ULONG64 rip = RIP_sig( ucontext );
+    int prot;
+
+    if (signal != SIGSEGV && signal != SIGBUS) return FALSE;
+    /* an instruction fetch on a protected page; macOS reports it as
+     * SEGV_ACCERR, or as BUS_ADRERR in some paths */
+    if (!siginfo || (siginfo->si_code != SEGV_ACCERR && siginfo->si_code != BUS_ADRERR)) return FALSE;
+    if ((ULONG64)siginfo->si_addr != rip &&
+        ((ULONG64)siginfo->si_addr & ~(eaac_page_size - 1)) != (rip & ~(eaac_page_size - 1))) return FALSE;
+    if (!eaac_query_page_prot( rip & ~(eaac_page_size - 1), &prot )) return FALSE;
+    return (prot & PROT_READ) && !(prot & PROT_EXEC);
+#else
+    return FALSE;
+#endif
+}
+
+static void trace_patched_stub_termination( ucontext_t *ucontext, const char *instruction )
+{
+    ULONG64 caller = 0;
+    SIZE_T bytes;
+
+    /* NtTerminateProcess is Windows 10 19045 syscall 0x2c. Read the guest
+     * return address only for this diagnostic, with page permissions checked. */
+    if (!TRACE_ON(seh) || (unsigned int)RAX_sig(ucontext) != 0x2c) return;
+    bytes = virtual_uninterrupted_read_memory( (const void *)RSP_sig(ucontext), &caller, sizeof(caller) );
+    if (bytes != sizeof(caller)) caller = 0;
+    TRACE_(seh)( "patched NtTerminateProcess via %s at %#llx: handle %#llx exit_code %08x "
+                 "rsp %#llx caller_return %#llx caller_read %u\n", instruction,
+                 (unsigned long long)RIP_sig(ucontext), (unsigned long long)R10_sig(ucontext),
+                 (unsigned int)RDX_sig(ucontext), (unsigned long long)RSP_sig(ucontext),
+                 (unsigned long long)caller, (unsigned int)(bytes == sizeof(caller)) );
+}
+
 static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
 {
     ucontext_t *sigcontext = _sigcontext;
@@ -2283,6 +2959,127 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     struct xcontext context;
     EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)RIP_sig(sigcontext) };
 
+    /* the anti-cheat preloader announces itself with an execute fault on
+     * a read-only page; patch the fingerprinted Zw stubs before its
+     * decision code can read them */
+    if (eaac_patch_enabled && !eaac_patch_done &&
+        is_execute_fault_on_readable_page( signal, siginfo, sigcontext ))
+    {
+        if (!__sync_lock_test_and_set( &eaac_stubs_patched, 1 ))
+        {
+            UINT64 t0 = 0, t1 = 0;
+            BOOL timed = eaac_monotonic_ns( &t0 );
+            unsigned int patched = eaac_patch_windows_zw_stubs( write_windows_stub );
+            timed = timed && eaac_monotonic_ns( &t1 );
+            TRACE_(seh)( "patched %u Zw stubs to Windows 19045 bytes in %llu us\n", patched,
+                         timed ? (unsigned long long)((t1 - t0) / 1000) : 0ULL );
+            __sync_synchronize();
+            eaac_patch_done = TRUE;
+        }
+        else
+        {
+            UINT64 start = 0, now = 0;
+            unsigned int spins = 0;
+
+            /* fail safe: if the clock is unavailable, do not wait at all */
+            if (eaac_monotonic_ns( &start ))
+            {
+                now = start;
+                while (!eaac_patch_done && now - start < EAAC_PATCH_WAIT_NS)
+                {
+                    sched_yield();
+                    spins++;
+                    if (!eaac_monotonic_ns( &now )) break;
+                }
+            }
+            TRACE_(seh)( "waited for Zw stub patch: done %u spins %u elapsed %llu us\n",
+                         (unsigned int)eaac_patch_done, spins,
+                         (unsigned long long)((now - start) / 1000) );
+        }
+    }
+
+    /* a call into a patched stub branches to the int 0x2e instruction the
+     * byte-exact Windows stub carries whenever wine's KUSER_SHARED_DATA
+     * SystemCall flag is set.  The stub's wine dispatch tail is gone
+     * (NOP padding, hashed by the loader), so dispatch through the wine
+     * syscall frame instead, with the Windows number translated to the
+     * wine id; the dispatcher lands the guest back at the stub's ret */
+    if (eaac_stubs_patched && (signal == SIGSEGV || signal == SIGBUS))
+    {
+        extern const void *__wine_syscall_dispatcher_prolog_end_ptr;
+        ULONG64 rip = RIP_sig( sigcontext );
+        if (rip > 0x15 && is_patched_stub_address( rip - 0x15 ) &&
+            *(const BYTE *)rip == 0xcd && *(const BYTE *)(rip + 1) == 0x2e)
+        {
+            unsigned int id = wine_syscall_id_for_windows_nr( (unsigned int)RAX_sig( sigcontext ) );
+            if (id && !(id & WIN_SYSCALL_KNOWN))
+            {
+                struct syscall_frame *frame = get_syscall_frame( data );
+                ULONG64 stub = rip - 0x15;
+                id--;
+                TRACE_(seh)( "patched-stub call to %#llx: int 0x2e -> wine id %#x\n",
+                             (unsigned long long)stub, id );
+                trace_patched_stub_termination( sigcontext, "int 0x2e" );
+                frame->rip = stub + 0x1f;  /* the dispatcher subtracts 0xb -> returns at the stub ret */
+                frame->rcx = rip;
+                frame->eflags = EFL_sig( sigcontext );
+                frame->restore_flags = 0;
+                if (instrumentation_callback) frame->restore_flags |= RESTORE_FLAGS_INSTRUMENTATION;
+                RAX_sig( sigcontext ) = id;
+                RCX_sig( sigcontext ) = (ULONG_PTR)frame;
+                R11_sig( sigcontext ) = tf_guest_flags( frame->eflags );
+                if (EFL_sig( sigcontext ) & 0x100)
+                {
+                    EFL_sig( sigcontext ) &= ~0x100;  /* clear single-step flag */
+                    frame->restore_flags |= CONTEXT_CONTROL;
+                }
+                EFL_sig( sigcontext ) &= ~0x40400;  /* kernel FMASK: Wine C ABI runs with DF=0, AC=0 */
+                RIP_sig( sigcontext ) = (ULONG64)__wine_syscall_dispatcher_prolog_end_ptr;
+#ifdef __APPLE__
+                check_rosetta_mxcsr( data, sigcontext );
+#endif
+                return;
+            }
+            if (TRACE_ON(seh) && eaac_xlat_fail_logged++ < 64)
+                TRACE_(seh)( "patched-stub translation failed: int 0x2e at %#llx, Windows nr %#x, cache entry %#x\n",
+                             (unsigned long long)rip, (unsigned int)RAX_sig(sigcontext), id );
+        }
+    }
+#ifdef __APPLE__
+    /* WINE_RWX_WX_EMULATION: see virtual.c */
+    {
+        struct thread_data *wx_data = data;
+        if (wx_data->wx_page)
+        {
+            /* another fault while a page is open for one store: close it (or release it for good when the
+             * instruction straddles two protected pages), keep our trap flag out of the guest */
+            if (TRAP_sig(sigcontext) == TRAP_x86_PAGEFLT) virtual_wx_cross( siginfo->si_addr );
+            else virtual_wx_step();
+            if (wx_data->wx_tf) EFL_sig(sigcontext) &= ~0x100;
+            wx_data->wx_tf = FALSE;
+        }
+        if (TRAP_sig(sigcontext) == TRAP_x86_PAGEFLT)
+        {
+            BOOL step;
+            if (virtual_wx_fault( siginfo->si_addr, (void *)RIP_sig(sigcontext), is_inside_syscall( data, RSP_sig(sigcontext) ),
+                                  tf_thread_data() && (amd64_thread_data( data )->tf_state & TF_CARRIER), &step ))
+            {
+                if (step)
+                {
+                    wx_data->wx_tf = !(EFL_sig(sigcontext) & 0x100);
+                    wx_data->wx_rip = (void *)RIP_sig(sigcontext);
+                    wx_data->wx_swallow = FALSE;
+                    EFL_sig(sigcontext) |= 0x100;
+                }
+                leave_handler( data, sigcontext );
+                return;
+            }
+        }
+    }
+#endif
+
+    if (tf_thread_data() && (amd64_thread_data( data )->tf_state & TF_CARRIER) &&
+        !is_inside_syscall( data, RSP_sig(sigcontext) )) TF_STOP("native-fault-unsupported");
     save_context( data, &context, sigcontext );
 
     switch(TRAP_sig(sigcontext))
@@ -2374,7 +3171,43 @@ static void trap_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     struct xcontext context;
     EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)RIP_sig(sigcontext) };
 
+#ifdef __APPLE__
+    if (TRAP_sig(sigcontext) == TRAP_x86_TRCTRAP && !data->wx_page && data->wx_swallow)
+    {
+        /* the step trap of a store whose window a context capture closed while the trap was in flight */
+        data->wx_swallow = FALSE;
+        EFL_sig(sigcontext) &= ~0x100;
+        leave_handler( data, sigcontext );
+        return;
+    }
+    if (TRAP_sig(sigcontext) == TRAP_x86_TRCTRAP && data->wx_page &&
+        is_inside_signal_stack( data, (void *)RSP_sig(sigcontext) ))
+    {
+        /* Rosetta takes the step trap on the flags sigreturn has just restored while the thread is still inside
+         * the signal return trampoline, before the store has run. The trap flag and the open page belong to the
+         * guest context that sigreturn is restoring: leave both alone, the real step trap follows the store. */
+        leave_handler( data, sigcontext );
+        return;
+    }
+    if (TRAP_sig(sigcontext) == TRAP_x86_TRCTRAP && data->wx_page)
+    {
+        struct thread_data *wx_data = data;
+        BOOL ours = wx_data->wx_tf;
+
+        wx_data->wx_tf = FALSE;
+        virtual_wx_step();
+        if (ours)
+        {
+            EFL_sig(sigcontext) &= ~0x100;
+            leave_handler( data, sigcontext );
+            return;
+        }
+        /* the trap flag was already set by the guest or the trap-flag emulation: that step is theirs too */
+    }
+#endif
     if (handle_syscall_trap( data, sigcontext, siginfo )) return;
+    if (tf_thread_data() && (amd64_thread_data( data )->tf_state & TF_CARRIER) &&
+        TRAP_sig(sigcontext) != TRAP_x86_TRCTRAP) TF_STOP("non-step-trap-unsupported");
 
     save_context( data, &context, sigcontext );
 
@@ -2382,19 +3215,41 @@ static void trap_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     {
     case TRAP_x86_TRCTRAP:
         rec.ExceptionCode = EXCEPTION_SINGLE_STEP;
-
-        /* when single stepping can't tell whether this is a hw bp or a
-         * single step interrupt. try to avoid as much overhead as possible
-         * and only do a server call if there is any hw bp enabled. */
-        if (!(context.c.EFlags & 0x100) || (context.c.Dr7 & 0xff))
+        if (tf_thread_data())
         {
-            /* (possible) hardware breakpoint, fetch the debug registers */
-            DWORD saved_flags = context.c.ContextFlags;
-            context.c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-            NtGetContextThread(GetCurrentThread(), &context.c);
-            context.c.ContextFlags |= saved_flags;  /* restore flags */
+            struct amd64_thread_data *amd64_data = amd64_thread_data( data );
+            BOOL completed = !(amd64_data->tf_state & TF_BOUNDARY);
+            if (!(amd64_data->tf_state & TF_CARRIER))
+            {
+                if (amd64_data->dr7 & 0xff) TF_STOP("unclassified-single-step");
+                /* A guest may set TF with native POPFQ before any breakpoint is armed. */
+                if (EFL_sig(sigcontext) & 0x100) tf_debug_event( &context.c, 0x4000 );
+            }
+            else if (!tf_prepare( &context.c, completed ))
+            {
+                tf_set_sigcontext( &context.c, sigcontext );
+                leave_handler( data, sigcontext );
+                return;
+            }
+            rec.ExceptionAddress = (void *)context.c.Rip;
+            /* setup_raise_exception() leaves this to us while emulating. */
+            context.c.EFlags &= ~0x100;
         }
-        context.c.EFlags &= ~0x100;  /* clear single-step flag */
+        else
+        {
+            /* when single stepping can't tell whether this is a hw bp or a
+             * single step interrupt. try to avoid as much overhead as possible
+             * and only do a server call if there is any hw bp enabled. */
+            if (!(context.c.EFlags & 0x100) || (context.c.Dr7 & 0xff))
+            {
+                /* (possible) hardware breakpoint, fetch the debug registers */
+                DWORD saved_flags = context.c.ContextFlags;
+                context.c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+                NtGetContextThread(GetCurrentThread(), &context.c);
+                context.c.ContextFlags |= saved_flags;  /* restore flags */
+            }
+            context.c.EFlags &= ~0x100;  /* clear single-step flag */
+        }
         break;
     case TRAP_x86_BPTFLT:
         rec.ExceptionAddress = (char *)rec.ExceptionAddress - 1;  /* back up over the int3 instruction */
@@ -2421,6 +3276,8 @@ static void fpe_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     struct xcontext context;
     EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)RIP_sig(sigcontext) };
 
+    if (tf_thread_data() && (amd64_thread_data( data )->tf_state & TF_CARRIER))
+        TF_STOP("floating-point-fault-unsupported");
     save_context( data, &context, sigcontext );
 
     switch (siginfo->si_code)
@@ -2567,6 +3424,7 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
             return;
         }
         context->c.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS | CONTEXT_EXCEPTION_REQUEST;
+        if (tf_thread_data()) context->c.ContextFlags |= CONTEXT_DEBUG_REGISTERS;
         if (frame->restore_flags & RESTORE_FLAGS_INCOMPLETE_FRAME_CONTEXT)
         {
             frame->restore_flags &= ~RESTORE_FLAGS_INCOMPLETE_FRAME_CONTEXT;
@@ -2611,12 +3469,104 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
 }
 
 
+/* Validate flags for NtInitializeRegistry (Windows syscall 0x101).
+ * Valid flags return STATUS_ACCESS_DENIED; out-of-range flags return STATUS_INVALID_PARAMETER.
+ * Other known syscalls remain unsupported (STATUS_NOT_IMPLEMENTED). */
+extern ULONG unsupported_windows_syscall_status( unsigned int nr, ULONG64 first_arg );
+__ASM_GLOBAL_FUNC( unsupported_windows_syscall_status,
+                   "cmpl $0x101,%edi\n\t"
+                   "jne 3f\n\t"
+                   "cmpw $2,%si\n\t"
+                   "jbe 2f\n\t"
+                   "cmpw $0x1000,%si\n\t"
+                   "jb 1f\n\t"
+                   "cmpw $0x13e8,%si\n\t"
+                   "jbe 2f\n\t"
+                   "1: movl $0xc000000d,%eax\n\t" /* STATUS_INVALID_PARAMETER */
+                   "ret\n\t"
+                   "2: movl $0xc0000022,%eax\n\t" /* STATUS_ACCESS_DENIED */
+                   "ret\n\t"
+                   "3: movl $0xc0000002,%eax\n\t" /* STATUS_NOT_IMPLEMENTED */
+                   "ret" );
+
+
+#ifdef __APPLE__
+/**********************************************************************
+ *		translate_windows_syscall
+ *
+ * A syscall from code that is not a wine syscall stub is native code using the
+ * Windows syscall ABI (first argument in r10, further register arguments in
+ * rdx/r8/r9, stack arguments at rsp+0x28): service it through the wine syscall
+ * stub of the Windows function with the same number, or fail like the Windows
+ * kernel if the number is not a Windows syscall.  Stubs the EA anti-cheat patch
+ * rewrote with Windows numbers translate back the same way.  macOS delivers
+ * SIGSYS with rip already advanced to the instruction after the syscall.
+ * Returns FALSE when the syscall was completed here.
+ */
+static BOOL translate_windows_syscall( ucontext_t *sigcontext )
+{
+    ULONG64 rip = RIP_sig( sigcontext );
+    unsigned int id;
+
+    if (!is_wine_syscall_stub_address( rip ))
+    {
+        id = wine_syscall_id_for_windows_nr( (unsigned int)RAX_sig(sigcontext) );
+
+        TRACE_(seh)("foreign syscall %#x at %p -> wine id %#x, args %#llx %#llx %#llx.\n",
+                    (unsigned int)RAX_sig(sigcontext), (void *)rip,
+                    id && !(id & WIN_SYSCALL_KNOWN) ? id - 1 : id,
+                    (unsigned long long)R10_sig(sigcontext), (unsigned long long)RDX_sig(sigcontext),
+                    (unsigned long long)R8_sig(sigcontext));
+
+        if (id && !(id & WIN_SYSCALL_KNOWN))
+        {
+            /* handle_syscall_opcode() resumes after the syscall instruction, with rcx = rip as on Windows */
+            RAX_sig( sigcontext ) = id - 1;
+            return TRUE;
+        }
+        RAX_sig( sigcontext ) = (id & WIN_SYSCALL_KNOWN)
+            ? (ULONG)unsupported_windows_syscall_status( (unsigned int)RAX_sig( sigcontext ),
+                                                          R10_sig( sigcontext ) )
+            : (ULONG)STATUS_INVALID_SYSTEM_SERVICE;
+        RCX_sig( sigcontext ) = rip;   /* Windows leaves the return address in rcx */
+        R11_sig( sigcontext ) = EFL_sig( sigcontext );
+        return FALSE;
+    }
+
+    /* EAAC gate-5: stubs rewritten with Windows syscall numbers must translate back to
+     * wine ids before dispatch; the dispatcher is indexed by wine id.  rip is stub + 0x14 */
+    if (!is_patched_stub_address( rip ) && !is_patched_stub_address( rip - 0x14 )) return TRUE;
+
+    id = wine_syscall_id_for_windows_nr( (unsigned int)RAX_sig( sigcontext ) );
+    if (id && !(id & WIN_SYSCALL_KNOWN))
+    {
+        id--;
+        TRACE_(seh)("patched-stub syscall %#x at %p -> wine id %#x\n",
+                    (unsigned int)RAX_sig( sigcontext ), (void *)rip, id);
+        trace_patched_stub_termination( sigcontext, "syscall" );
+        RAX_sig( sigcontext ) = id;
+        return TRUE;
+    }
+    if (TRACE_ON(seh) && eaac_xlat_fail_logged++ < 64)
+        TRACE_(seh)( "patched-stub translation failed: syscall at %#llx, Windows nr %#x, cache entry %#x\n",
+                     (unsigned long long)rip, (unsigned int)RAX_sig(sigcontext), id );
+    RAX_sig( sigcontext ) = (ULONG)STATUS_INVALID_SYSTEM_SERVICE;
+    RCX_sig( sigcontext ) = rip;
+    R11_sig( sigcontext ) = EFL_sig( sigcontext );
+    return FALSE;
+}
+#endif
+
+
 #if defined(__APPLE__) || defined(__linux__)
 /**********************************************************************
  *		sigsys_handler
  *
  * Handler for SIGSYS, signals that a non-existent system call was invoked.
- * On Mac, this is only called on macOS 14 Sonoma and later.
+ * On Mac, this is only called on macOS 14 Sonoma and later.  Syscalls executed by
+ * wine's own stubs are dispatched as usual; a syscall from native code using the
+ * Windows ABI is emulated by dispatching the wine syscall stub of the Windows
+ * function with the same number (see unix/winsyscall.c).
  */
 static void sigsys_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
 {
@@ -2631,7 +3581,13 @@ static void sigsys_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         return;
     }
 #endif
+#ifdef __APPLE__
+    if (!translate_windows_syscall( sigcontext )) return;
+#endif
     handle_syscall_opcode( _sigcontext, data );
+#ifdef __APPLE__
+    check_rosetta_mxcsr( data, sigcontext );
+#endif
 }
 #endif
 
@@ -2718,6 +3674,7 @@ NTSTATUS signal_alloc_thread( TEB *teb )
         else thread_data->fs = fs32_sel;
     }
     thread_data->frame_size = frame_size;
+    tf_reset_thread( thread_data );
     return STATUS_SUCCESS;
 }
 
@@ -2789,6 +3746,21 @@ void signal_init_process( TEB *teb )
     WOW_TEB *wow_teb = get_wow_teb( teb );
     void *ptr;
 
+    /* the process parameters exist (init_startup_info ran), and no signal
+     * handler is installed yet */
+#ifdef __APPLE__
+    {
+        const char *shared = getenv( "WINE_MACOS_SHARED_GS" );
+        const char *dll_dir = hub_rules_dll_dir();
+        if ((shared && atoi( shared )) || (dll_dir && strstr( dll_dir, "d3dmetal" )))
+            macos_shared_gs = 1;
+        else if (dll_dir)
+            TRACE_(seh)( "hub_rules_dll_dir=%s (shared_gs=0)\n", dll_dir );
+    }
+#endif
+    eaac_init_page_size();
+    eaac_patch_init_gate();
+
     if (user_shared_data->XState.Size) xstate_size = user_shared_data->XState.Size - sizeof(XSAVE_FORMAT);
     frame_size = offsetof( struct syscall_frame, xstate ) + xstate_size;
     xstate_extended_features = user_shared_data->XState.EnabledFeatures & ~(UINT64)3;
@@ -2815,6 +3787,31 @@ void signal_init_process( TEB *teb )
 
     alloc_syscall_frame( (frame_size + 63) & ~63 );
     signal_alloc_thread( teb );
+
+#ifdef __APPLE__
+    /* CW Hack 24256: We need the value of sysctl.proc_translated in signal
+       handlers but sysctl[byname] is not signal-safe. */
+    {
+        int ret = 0;
+        size_t size = sizeof(ret);
+        if (sysctlbyname( "sysctl.proc_translated", &ret, &size, NULL, 0 ) == -1)
+            is_rosetta2 = 0;
+        else
+            is_rosetta2 = ret;
+    }
+
+    /* Rosetta status is already cached above; sysctlbyname is not signal-safe. */
+    {
+        const char *mode = getenv( "WINE_TF_EMULATION" );
+
+        tf_emulation = mode && !strcmp( mode, "1" ) && is_rosetta2 && !wow_teb;
+        if (tf_emulation)
+        {
+            tf_max_steps = tf_env_budget( "WINE_TF_MAX_STEPS", tf_max_steps );
+            tf_max_ns = tf_env_budget( "WINE_TF_MAX_NS", tf_max_ns );
+        }
+    }
+#endif
 
     sig_act.sa_mask = server_block_set;
     sig_act.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
@@ -2897,7 +3894,21 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
 #elif defined(__NetBSD__)
     sysarch( X86_64_SET_GSBASE, &teb );
 #elif defined (__APPLE__)
+    if (!macos_shared_gs)
+    {
+        const char *shared = getenv( "WINE_MACOS_SHARED_GS" );
+        const char *dll_dir = hub_rules_dll_dir();
+        if ((shared && atoi( shared )) || (dll_dir && strstr( dll_dir, "d3dmetal" )))
+            macos_shared_gs = 1;
+    }
     thread_data->pthread_teb = mac_thread_gsbase();
+    if (macos_shared_gs)
+    {
+        __asm__ volatile ("movq %0,%%gs:%c1" :: "r" (teb->Tib.Self), "n" (FIELD_OFFSET(TEB, Tib.Self)));
+        __asm__ volatile ("movq %0,%%gs:%c1" :: "r" (teb->ThreadLocalStoragePointer), "n" (FIELD_OFFSET(TEB, ThreadLocalStoragePointer)));
+        __asm__ volatile ("movq %0,%%gs:%c1" :: "r" (teb->Peb), "n" (FIELD_OFFSET(TEB, Peb)));
+        teb->Instrumentation[0] = thread_data->pthread_teb;
+    }
 #else
 # error Please define setting %gs for your architecture
 #endif
@@ -2941,6 +3952,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
     ctx = (CONTEXT *)((ULONG_PTR)context.Rsp & ~15) - 1;
     *ctx = context;
     ctx->ContextFlags = CONTEXT_FULL;
+    if (tf_thread_data()) ctx->ContextFlags |= CONTEXT_DEBUG_REGISTERS;
     memset( &frame->xstate, 0, sizeof(frame->xstate) );
     if (user_shared_data->XState.CompactionEnabled)
         frame->xstate.CompactionMask = 0x8000000000000000 | user_shared_data->XState.EnabledFeatures;
@@ -3007,7 +4019,12 @@ __ASM_GLOBAL_FUNC( signal_start_thread,
  */
 __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_gs_load") ":\n\t"
+#ifdef __APPLE__
+                   "movq %gs:0x30,%rcx\n\t"        /* teb (works in both swapped and shared GS modes) */
+                   "movq 0x378(%rcx),%rcx\n\t"    /* thread_data->syscall_frame */
+#else
                    "movq %gs:0x378,%rcx\n\t"       /* thread_data->syscall_frame */
+#endif
                    "popq 0x70(%rcx)\n\t"           /* frame->rip */
                    __ASM_CFI(".cfi_adjust_cfa_offset -8\n\t")
                    __ASM_CFI_REG_IS_AT2(rip, rcx, 0xf0,0x00)
@@ -3144,11 +4161,14 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "leaq -0x98(%rbp),%rcx\n"
                    "2:\n\t"
 #elif defined __APPLE__
+                   "cmpl $0," __ASM_NAME("macos_shared_gs") "(%rip)\n\t"
+                   "jnz 97f\n\t"
                    "movq 0x320(%r13),%rdi\n\t"     /* amd64_thread_data()->pthread_teb */
                    "xorl %esi,%esi\n\t"
                    "movl $0x3000003,%eax\n\t"      /* _thread_set_tsd_base */
                    "syscall\n\t"
                    "leaq -0x98(%rbp),%rcx\n"
+                   "97:\n\t"
 #endif
                    "ldmxcsr 0x33c(%r13)\n\t"       /* amd64_thread_data()->mxcsr */
                    "movl 0xb0(%rcx),%eax\n\t"      /* frame->syscall_id */
@@ -3202,14 +4222,19 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
 # endif
                    "1:\n\t"
 #elif defined __APPLE__
-                   "movq %rax,%r8\n\t"
+                   "cmpl $0," __ASM_NAME("macos_shared_gs") "(%rip)\n\t"
+                   "jz 98f\n\t"
+                   "movq %r13,%gs:0x30\n\t"
+                   "jmp 99f\n"
+                   "98:\tmovq %rax,%r8\n\t"
                    "movq %rcx,%rdx\n\t"
                    "movq %r13,%rdi\n\t"            /* teb */
                    "xorl %esi,%esi\n\t"
                    "movl $0x3000003,%eax\n\t"      /* _thread_set_tsd_base */
                    "syscall\n\t"
                    "movq %rdx,%rcx\n\t"
-                   "movq %r8,%rax\n\t"
+                   "movq %r8,%rax\n"
+                   "99:\n\t"
 #endif
                    "movl 0xb4(%rcx),%edx\n\t"      /* frame->restore_flags */
                    "testl $0x48,%edx\n\t"          /* CONTEXT_FLOATING_POINT | CONTEXT_XSTATE */
@@ -3293,12 +4318,26 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "movq 0x40(%rcx),%r10\n\t"
                    "movq 0x48(%rcx),%r11\n\t"
                    "movq 0x10(%rcx),%rcx\n\t"
+#ifdef __APPLE__
+                   "cmpl $0," __ASM_NAME("tf_emulation") "(%rip)\n\t"
+                   "jz 8f\n\t"
+                   "pushq 16(%rsp)\n\t"
+                   "jmp 9f\n"
+                   "8:\tpushfq\n"
+                   "9:\tandq $~0x4000,(%rsp)\n\t"
+#else
                    "pushfq\n\t"
-                   "andq $~0x4000,(%rsp)\n\t" /* make sure NT flag is not set, or iretq will fault */
+                   "andq $~0x4000,(%rsp)\n\t"
+#endif /* make sure NT flag is not set, or iretq will fault */
                    "popfq\n\t"
                    "iretq\n"
                    /* RESTORE_FLAGS_INSTRUMENTATION */
+#ifdef __APPLE__
+                   "2:\tmovq %gs:0x30,%r10\n\t"
+                   "movq 0x330(%r10),%r10\n\t"    /* amd64_thread_data()->instrumentation_callback */
+#else
                    "2:\tmovq %gs:0x330,%r10\n\t"  /* amd64_thread_data()->instrumentation_callback */
+#endif
                    "movq (%r10),%r10\n\t"
                    "test %r10,%r10\n\t"
                    "jz 3b\n\t"
@@ -3357,7 +4396,12 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher_return,
                    "jmp " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") )
 
 __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher_instrumentation,
+#ifdef __APPLE__
+                   "movq %gs:0x30,%rcx\n\t"
+                   "movq 0x378(%rcx),%rcx\n\t"    /* thread_data->syscall_frame */
+#else
                    "movq %gs:0x378,%rcx\n\t"       /* thread_data->syscall_frame */
+#endif
                    "popq 0x70(%rcx)\n\t"           /* frame->rip */
                    __ASM_CFI(".cfi_adjust_cfa_offset -8\n\t")
                    __ASM_CFI_REG_IS_AT2(rip, rcx, 0xf0,0x00)
@@ -3375,7 +4419,12 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher_instrumentation,
 __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    "movq %rcx,%r10\n\t"
                    __ASM_LOCAL_LABEL("__wine_unix_call_dispatcher_gs_load") ":\n\t"
+#ifdef __APPLE__
+                   "movq %gs:0x30,%rcx\n\t"
+                   "movq 0x378(%rcx),%rcx\n\t"    /* thread_data->syscall_frame */
+#else
                    "movq %gs:0x378,%rcx\n\t"       /* thread_data->syscall_frame */
+#endif
                    "popq 0x70(%rcx)\n\t"           /* frame->rip */
                    __ASM_CFI(".cfi_adjust_cfa_offset -8\n\t")
                    __ASM_CFI_REG_IS_AT2(rip, rcx, 0xf0,0x00)
@@ -3460,10 +4509,13 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    "popq %r8\n\t"
                    "2:\n\t"
 #elif defined __APPLE__
+                   "cmpl $0," __ASM_NAME("macos_shared_gs") "(%rip)\n\t"
+                   "jnz 97f\n\t"
                    "movq 0x320(%r13),%rdi\n\t"     /* amd64_thread_data()->pthread_teb */
                    "xorl %esi,%esi\n\t"
                    "movl $0x3000003,%eax\n\t"      /* _thread_set_tsd_base */
-                   "syscall\n\t"
+                   "syscall\n"
+                   "97:\n\t"
 #endif
                    "ldmxcsr 0x33c(%r13)\n\t"       /* amd64_thread_data()->mxcsr */
                    "movq %r8,%rdi\n\t"             /* args */
@@ -3498,14 +4550,19 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
 # endif
                    "1:\n\t"
 #elif defined __APPLE__
-                   "movq %rax,%rdx\n\t"
+                   "cmpl $0," __ASM_NAME("macos_shared_gs") "(%rip)\n\t"
+                   "jz 98f\n\t"
+                   "movq %r13,%gs:0x30\n\t"
+                   "jmp 99f\n"
+                   "98:\tmovq %rax,%rdx\n\t"
                    "movq %rcx,%r14\n\t"
                    "movq %r13,%rdi\n\t"            /* teb */
                    "xorl %esi,%esi\n\t"
                    "movl $0x3000003,%eax\n\t"      /* _thread_set_tsd_base */
                    "syscall\n\t"
                    "movq %r14,%rcx\n\t"
-                   "movq %rdx,%rax\n\t"
+                   "movq %rdx,%rax\n"
+                   "99:\n\t"
                    "movq 0x60(%rcx),%r14\n\t"
 #endif
                    "movq 0x58(%rcx),%r13\n\t"

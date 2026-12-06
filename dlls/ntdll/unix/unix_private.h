@@ -142,6 +142,10 @@ struct thread_data
     const struct msync_wait *msync_wait; /* wait the thread has registered with the msync server */
     void        *abort_jmp;         /* setjmp buffer abort_thread() returns to instead of ending the thread */
     BOOL         aborted;           /* the thread was killed and ends when its unix call returns */
+    void        *wx_page;           /* page opened for one store by WINE_RWX_WX_EMULATION */
+    BOOL         wx_tf;             /* the trap flag was set by that emulation */
+    BOOL         wx_swallow;        /* the window was closed after its store ran: one step trap is still in flight */
+    void        *wx_rip;            /* instruction the open window is for */
     char         debug_info[0x800]; /* debug_info structure */
     char         signal_stack[];    /* signal stack */
     /* char kernel_stack[] */
@@ -190,6 +194,10 @@ C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct teb_data, syscall_tabl
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct teb_data, syscall_frame ) == 0x218 );
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct teb_data, syscall_trace ) == 0x21c );
 #endif
+
+extern BOOL virtual_wx_fault( void *addr, void *rip, BOOL in_syscall, BOOL carrier, BOOL *step );
+extern void virtual_wx_step(void);
+extern void virtual_wx_cross( void *addr );
 
 /* returns TRUE if the async is complete; FALSE if it should be restarted */
 typedef BOOL async_callback_t( void *user, ULONG_PTR *info, unsigned int *status );
@@ -373,6 +381,7 @@ extern ssize_t virtual_locked_read( int fd, void *addr, size_t size );
 extern ssize_t virtual_locked_pread( int fd, void *addr, size_t size, off_t offset );
 extern ssize_t virtual_locked_recvmsg( int fd, struct msghdr *hdr, int flags );
 extern BOOL virtual_is_valid_code_address( const void *addr, SIZE_T size );
+extern BOOL virtual_read_executable_byte( const void *addr, BYTE *value );
 extern void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t size, EXCEPTION_RECORD *rec );
 extern BOOL virtual_check_buffer_for_read( const void *ptr, SIZE_T size );
 extern BOOL virtual_check_buffer_for_write( void *ptr, SIZE_T size );
@@ -796,5 +805,22 @@ static inline int is_gdt_sel( WORD sel )
 }
 
 #endif  /* defined(__i386__) || defined(__x86_64__) */
+
+#if defined(__x86_64__)
+
+/* set on syscall numbers that exist on Windows but have no wine stub */
+#define WIN_SYSCALL_KNOWN 0x80000000
+
+extern void init_windows_syscall_cache( void *base, unsigned int size );
+extern BOOL is_wine_syscall_stub_address( ULONG64 addr );
+/* Returns id + 1 for a wine stub, WIN_SYSCALL_KNOWN for an unsupported Windows
+ * call, or zero for an unknown number. Decode only supported entries. */
+extern unsigned int wine_syscall_id_for_windows_nr( unsigned int nr );
+extern ULONG64 get_wine_syscall_stub_address( const char *name );
+extern BOOL is_patched_stub_address( ULONG64 addr );
+extern unsigned int eaac_patch_windows_zw_stubs( BOOL (*write_stub)( BYTE *addr, unsigned int nr ) );
+extern void eaac_patch_init_env( const char *exes );
+
+#endif  /* defined(__x86_64__) */
 
 #endif /* __NTDLL_UNIX_PRIVATE_H */

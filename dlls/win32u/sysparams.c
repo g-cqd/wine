@@ -1820,7 +1820,10 @@ static void add_gpu( const char *name, const struct pci_id *pci_id, const GUID *
            pci_id->subsystem, pci_id->revision, debugstr_guid( uuid ) );
 
     if (!enum_key && !(enum_key = reg_create_ascii_key( NULL, enum_keyA, 0, NULL )))
+    {
+        ERR( "Failed to create enum key\n" );
         return;
+    }
 
     if (!ctx->mutex)
     {
@@ -1828,7 +1831,11 @@ static void add_gpu( const char *name, const struct pci_id *pci_id, const GUID *
         prepare_devices();
     }
 
-    if (!(gpu = calloc( 1, sizeof(*gpu) ))) return;
+    if (!(gpu = calloc( 1, sizeof(*gpu) )))
+    {
+        ERR( "Failed to allocate gpu\n" );
+        return;
+    }
     gpu->refcount = 1;
     gpu->index = ctx->gpu_count;
 
@@ -1848,7 +1855,11 @@ static void add_gpu( const char *name, const struct pci_id *pci_id, const GUID *
 
     snprintf( gpu->path, sizeof(gpu->path), "PCI\\VEN_%04X&DEV_%04X&SUBSYS_%08X&REV_%02X\\%08X",
               pci_id->vendor, pci_id->device, pci_id->subsystem, pci_id->revision, gpu->index );
-    if (!(hkey = reg_create_ascii_key( enum_key, gpu->path, 0, NULL ))) return;
+    if (!(hkey = reg_create_ascii_key( enum_key, gpu->path, 0, NULL )))
+    {
+        ERR( "Failed to create gpu key %s\n", debugstr_a(gpu->path) );
+        return;
+    }
 
     if ((subkey = reg_create_ascii_key( hkey, "Device Parameters", 0, NULL )))
     {
@@ -1893,7 +1904,7 @@ static void add_gpu( const char *name, const struct pci_id *pci_id, const GUID *
 
     if (!write_gpu_to_registry( gpu, pci_id, memory ))
     {
-        WARN( "Failed to write gpu %p to registry\n", gpu );
+        ERR( "Failed to write gpu %p to registry\n", gpu );
         gpu_release( gpu );
     }
     else
@@ -2288,10 +2299,12 @@ static BOOL host_mode_changed( HKEY key, UINT index, const DEVMODEW *host )
 
 /* from_host is FALSE for the modes of a source win32u makes up, whose current mode is the one
  * stored and changes only through apply_display_settings. */
-static void add_source_modes( const DEVMODEW *current, UINT host_modes_count, const DEVMODEW *host_modes,
+static void add_source_modes( const DEVMODEW *current_in, UINT host_modes_count, const DEVMODEW *host_modes,
                               BOOL from_host, struct device_manager_ctx *ctx )
 {
-    DEVMODEW dummy, physical, detached = *current, virtual, registry, *virtual_modes = NULL;
+    DEVMODEW current_mode = *current_in, *current = &current_mode;
+    BOOL emulated = emulate_modeset || (current_mode.dmDisplayFlags & WINE_DM_EMULATED);
+    DEVMODEW dummy, physical, detached, virtual, registry, *virtual_modes = NULL;
     UINT virtual_count, modes_count = host_modes_count;
     const DEVMODEW *modes = host_modes;
     BOOL host_changed = FALSE;
@@ -2307,7 +2320,10 @@ static void add_source_modes( const DEVMODEW *current, UINT host_modes_count, co
     }
     source = LIST_ENTRY( list_tail( &sources ), struct source, entry );
 
-    if (emulate_modeset)
+    current_mode.dmDisplayFlags &= ~WINE_DM_EMULATED;
+    detached = current_mode;
+
+    if (emulated)
     {
         modes = current;
         modes_count = 1;
@@ -2457,6 +2473,12 @@ static UINT monitor_get_dpi( struct monitor *monitor, struct ratio *scale_x, str
     UINT dpi;
 
     if (!source || !(dpi = source->dpi)) dpi = system_dpi;
+    /* A program that sets a mode other than the native one sees that mode at its size: Windows keeps
+     * a scale factor per resolution, and lower modes are used at 100%.  The ratio between the mode and
+     * the physical one below still maps it onto the whole screen. */
+    if (source && (source->current.dmPelsWidth != source->physical.dmPelsWidth ||
+                   source->current.dmPelsHeight != source->physical.dmPelsHeight))
+        dpi = USER_DEFAULT_SCREEN_DPI;
     if (source && (source->state_flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP))
     {
         x.num = source->physical.dmPelsWidth;

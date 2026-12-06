@@ -84,6 +84,9 @@ extern bool allow_software_rendering;
 
 extern UINT64 app_icon_callback;
 extern UINT64 app_quit_request_callback;
+extern UINT64 regcreateopenkeyexa_callback;
+extern UINT64 regqueryvalueexa_callback;
+extern UINT64 regsetvalueexa_callback;
 
 extern const char* debugstr_cf(CFTypeRef t);
 
@@ -262,6 +265,8 @@ struct macdrv_win_data
     unsigned int        per_pixel_alpha : 1;    /* is window using per-pixel alpha? */
     unsigned int        minimized : 1;          /* is window minimized? */
     unsigned int        fullscreen : 1;         /* is the window visible rect fullscreen? (unrelated to native AppKit/Cocoa fullscreen) */
+    unsigned int        native_fullscreen : 1;  /* was the Cocoa window asked to enter a native full-screen space? */
+    unsigned int        covers_monitor : 1;     /* does the visible rect cover its monitor (decorations off screen)? */
     CFMutableArrayRef   d3dmetal_client_surfaces; /* client surfaces created through macdrv_functions */
     struct client_overlay client_overlay;
     struct remote_layer *remote_layers;         /* layers other processes render into this child window */

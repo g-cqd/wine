@@ -9,7 +9,10 @@ UNIX_LIBS    = $(IOKIT_LIBS) $(COREFOUNDATION_LIBS) $(CORESERVICES_LIBS) $(RT_LI
 
 EXTRADLLFLAGS = -nodefaultlibs
 
-VER_PRODUCTVERSION = 6,1,7601,24059
+# CW HACK 14392: fingerprinting code (the EA anti-cheat, for one) reads the ntdll version
+# resource, fixed file info and strings, to identify the OS build: stamp it as Windows 10 19045
+VER_PRODUCTVERSION = 10,0,19045,5804
+VER_FILEDESCRIPTION_STR = "NT Layer DLL"
 
 SOURCES = \
 	actctx.c \
@@ -71,6 +74,7 @@ SOURCES = \
 	unix/tape.c \
 	unix/thread.c \
 	unix/virtual.c \
+	unix/winsyscall.c \
 	unwind.c \
 	version.c \
 	wcstring.c

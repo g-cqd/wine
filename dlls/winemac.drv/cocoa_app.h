@@ -95,6 +95,8 @@ enum {
     NSTimeInterval cursorReassertTime;
     NSTimeInterval lastCursorReassertMoveTime;
     BOOL        cursorReassertScheduled;
+    BOOL        win32ClipsCursor;       /* the cursor clip comes from ClipCursor */
+    BOOL        implicitCursorClip;     /* the cursor clip is ours: hidden cursor in a full-screen space */
 
     NSTimeInterval lastSetCursorPositionTime;
 
@@ -141,11 +143,16 @@ enum {
 
     - (WineWindow*) frontWineWindow;
     - (BOOL) isAnyWineWindowVisible;
+    - (WineWindow*) rawMouseTargetWindow;
+    - (WineWindow*) scaledFullScreenWindow;
     - (void) adjustWindowLevels;
     - (void) prepareToMiniaturize;
     - (void) updateFullscreenPresentation:(BOOL)active;
     - (void) updateCursorLocationAssistance;
     - (void) updateFullscreenWindows;
+    - (void) updateImplicitCursorClip;
+    - (void) updateFullscreenPresentation:(BOOL)active;
+    - (BOOL) clipCursorForWin32:(BOOL)clipping rect:(CGRect)rect;
 
     - (BOOL) handleEvent:(NSEvent*)anEvent;
     - (void) didSendEvent:(NSEvent*)anEvent;

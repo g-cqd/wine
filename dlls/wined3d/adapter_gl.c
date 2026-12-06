@@ -1249,8 +1249,9 @@ static enum wined3d_feature_level feature_level_from_caps(const struct wined3d_g
     shader_model = min(shader_model, max(shader_caps->hs_version, 4));
     shader_model = min(shader_model, max(shader_caps->ds_version, 4));
 
+    /* macOS OpenGL 4.1 does not expose ARB_polygon_offset_clamp; requiring it drops Apple GPUs
+     * from D3D10/10.1 down to FL 9.3, breaking D3D10.1 apps like Rockstar Games Launcher. */
     if (gl_info->supported[WINED3D_GL_VERSION_3_2]
-            && gl_info->supported[ARB_POLYGON_OFFSET_CLAMP]
             && gl_info->supported[ARB_SAMPLER_OBJECTS])
     {
         if (shader_model >= 5
