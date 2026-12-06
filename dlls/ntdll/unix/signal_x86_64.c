@@ -3401,11 +3401,52 @@ static void quit_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
  *
  * Handler for SIGUSR1, used to signal a thread that it got suspended.
  */
+#ifdef __APPLE__
+/***********************************************************************
+ *           rewind_syscall_return
+ *
+ * On macOS the syscall dispatcher returns to user mode in two steps: it first moves %rsp past
+ * the syscall frame ("no longer inside syscall"), then makes a Mach call to point GSBASE back at
+ * the TEB. A signal delivered in between (most likely right at the exit of that Mach call, where
+ * pending signals are delivered) saw a thread that is neither inside the syscall nor in user code:
+ * its "user" context had %rip in ntdll.so and %rsp on the kernel stack. A thread suspended there
+ * reported that context to GetThreadContext, and Chromium's stack sampler (Rockstar's
+ * SocialClubHelper) then copied from that %rsp up to the thread's stack base, through the
+ * stack's no-access bottom page, and crashed.
+ * Move such a thread back to the start of the return sequence, inside the syscall, so that it is
+ * handled like any thread in a syscall; it redoes the return when the handler returns.
+ */
+static void rewind_syscall_return( struct thread_data *data, ucontext_t *sigcontext )
+{
+    extern const void *__wine_syscall_dispatcher_return_ptr;
+    extern const void *__wine_syscall_dispatcher_return_r8_ptr;
+    extern const void *__wine_syscall_dispatcher_return_tsd_done_ptr;
+    struct syscall_frame *frame = get_syscall_frame( data );
+    ULONG_PTR rip = RIP_sig( sigcontext );
+
+    if (!data->teb || macos_shared_gs) return;
+    if (rip < (ULONG_PTR)__wine_syscall_dispatcher_return_ptr ||
+        rip > (ULONG_PTR)__wine_syscall_dispatcher_return_tsd_done_ptr) return;
+    if (RSP_sig( sigcontext ) != (ULONG_PTR)frame + 0x70) return;
+
+    if (rip >= (ULONG_PTR)__wine_syscall_dispatcher_return_r8_ptr &&
+        rip < (ULONG_PTR)__wine_syscall_dispatcher_return_tsd_done_ptr)
+        RAX_sig( sigcontext ) = R8_sig( sigcontext );
+    RCX_sig( sigcontext ) = (ULONG_PTR)frame;
+    RSP_sig( sigcontext ) = (ULONG_PTR)frame;
+    RIP_sig( sigcontext ) = (ULONG_PTR)__wine_syscall_dispatcher_return_ptr;
+}
+#endif
+
+
 static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
 {
     ucontext_t *sigcontext = _sigcontext;
     struct thread_data *data = init_handler( sigcontext );
 
+#ifdef __APPLE__
+    rewind_syscall_return( data, sigcontext );
+#endif
     if (!data->teb)
     {
         server_select( NULL, 0, SELECT_INTERRUPTIBLE, 0, NULL, NULL );
@@ -4227,6 +4268,7 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "movq %r13,%gs:0x30\n\t"
                    "jmp 99f\n"
                    "98:\tmovq %rax,%r8\n\t"
+                   __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return_r8") ":\n\t"   /* return value is in %r8 from here */
                    "movq %rcx,%rdx\n\t"
                    "movq %r13,%rdi\n\t"            /* teb */
                    "xorl %esi,%esi\n\t"
@@ -4235,6 +4277,7 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "movq %rdx,%rcx\n\t"
                    "movq %r8,%rax\n"
                    "99:\n\t"
+                   __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return_tsd_done") ":\n\t"
 #endif
                    "movl 0xb4(%rcx),%edx\n\t"      /* frame->restore_flags */
                    "testl $0x48,%edx\n\t"          /* CONTEXT_FLOATING_POINT | CONTEXT_XSTATE */
@@ -4573,6 +4616,14 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
 
 __ASM_GLOBAL_POINTER( __ASM_NAME("__wine_syscall_dispatcher_prolog_end_ptr"),
                       __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_prolog_end") )
+#ifdef __APPLE__
+__ASM_GLOBAL_POINTER( __ASM_NAME("__wine_syscall_dispatcher_return_ptr"),
+                      __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") )
+__ASM_GLOBAL_POINTER( __ASM_NAME("__wine_syscall_dispatcher_return_r8_ptr"),
+                      __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return_r8") )
+__ASM_GLOBAL_POINTER( __ASM_NAME("__wine_syscall_dispatcher_return_tsd_done_ptr"),
+                      __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return_tsd_done") )
+#endif
 __ASM_GLOBAL_POINTER( __ASM_NAME("__wine_syscall_dispatcher_gs_load_ptr"),
                       __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_gs_load") )
 __ASM_GLOBAL_POINTER( __ASM_NAME("__wine_unix_call_dispatcher_prolog_end_ptr"),
