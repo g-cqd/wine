@@ -3202,12 +3202,9 @@ static BOOL get_system_config_tz_info( RTL_DYNAMIC_TIME_ZONE_INFORMATION *tzi, i
     if (!strncmp( path, default_tzinfo_dir, len ) && path[len] == '/')
         return get_tz_info_from_zoneinfo_name( tzi, path + len + 1, year );
 #ifdef __APPLE__
-    {
-        static const char macos_tzinfo_dir[] = "/var/db/timezone/zoneinfo";
-        len = sizeof( macos_tzinfo_dir ) - 1;
-        if (!strncmp( path, macos_tzinfo_dir, len ) && path[len] == '/')
-            return get_tz_info_from_zoneinfo_name( tzi, path + len + 1, year );
-    }
+    /* macOS resolves /etc/localtime into /private/var/db/timezone/tz/<ver>/zoneinfo/<Area/City>. */
+    if ((str = strstr( path, "/zoneinfo/" )))
+        return get_tz_info_from_zoneinfo_name( tzi, str + sizeof( "/zoneinfo/" ) - 1, year );
 #endif
     return FALSE;
 }
