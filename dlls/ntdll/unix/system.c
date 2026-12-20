@@ -3199,9 +3199,17 @@ static BOOL get_system_config_tz_info( RTL_DYNAMIC_TIME_ZONE_INFORMATION *tzi, i
 
     if (!realpath( "/etc/localtime", path )) return FALSE;
     len = sizeof( default_tzinfo_dir ) - 1;
-    if (strncmp( path, default_tzinfo_dir, len )) return FALSE;
-    if (path[len] != '/') return FALSE;
-    return get_tz_info_from_zoneinfo_name( tzi, path + len + 1, year );
+    if (!strncmp( path, default_tzinfo_dir, len ) && path[len] == '/')
+        return get_tz_info_from_zoneinfo_name( tzi, path + len + 1, year );
+#ifdef __APPLE__
+    {
+        static const char macos_tzinfo_dir[] = "/var/db/timezone/zoneinfo";
+        len = sizeof( macos_tzinfo_dir ) - 1;
+        if (!strncmp( path, macos_tzinfo_dir, len ) && path[len] == '/')
+            return get_tz_info_from_zoneinfo_name( tzi, path + len + 1, year );
+    }
+#endif
+    return FALSE;
 }
 
 static LONG64 get_current_tz_bias(void)
