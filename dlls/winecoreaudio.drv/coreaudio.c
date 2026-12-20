@@ -1394,6 +1394,29 @@ static NTSTATUS unix_create_stream(void *args)
                            "Privacy & Security, Microphone.\n");
     }
 
+    if(stream->flow == eRender){
+        /* Highball: keep each pull from the device under half a period. The device asks for
+         * its whole I/O buffer at once, 512 frames by default, which at 48 kHz is 10.7 ms,
+         * longer than the 10 ms period a shared-mode client is woken for. The buffer size is
+         * per process, so other apps keep theirs. */
+        AudioStreamBasicDescription hw;
+        UInt32 hw_size = sizeof(hw), cur = 0, cur_size = sizeof(cur), frames;
+        if(AudioUnitGetProperty(stream->unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0,
+                                &hw, &hw_size) == noErr && hw.mSampleRate > 0 &&
+           AudioUnitGetProperty(stream->unit, kAudioDevicePropertyBufferFrameSize, kAudioUnitScope_Global, 0,
+                                &cur, &cur_size) == noErr){
+            frames = muldiv(stream->period / 2, (int)hw.mSampleRate, 10000000);
+            if(frames > 0 && cur > frames){
+                sc = AudioUnitSetProperty(stream->unit, kAudioDevicePropertyBufferFrameSize, kAudioUnitScope_Global, 0,
+                                          &frames, sizeof(frames));
+                if(sc != noErr)
+                    WARN("Couldn't set the I/O buffer to %u frames: %x\n", (unsigned)frames, (int)sc);
+                else
+                    TRACE("I/O buffer %u -> %u frames at %u Hz\n", (unsigned)cur, (unsigned)frames, (unsigned)hw.mSampleRate);
+            }
+        }
+    }
+
     sc = AudioUnitInitialize(stream->unit);
     if(sc != noErr){
         WARN("Couldn't initialize: %x\n", (int)sc);
