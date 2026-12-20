@@ -849,22 +849,35 @@ static void create_dynamic_registry_keys(void)
 /* create the ComputerName registry keys */
 static void create_computer_name_keys(void)
 {
-    struct addrinfo hints = {0}, *res;
+    struct addrinfo hints = {0}, *res = NULL;
     char *dot, buffer[256], *name = buffer;
     HKEY key, subkey;
+    DWORD env_len;
 
-    if (gethostname( buffer, sizeof(buffer) )) return;
-    hints.ai_flags = AI_CANONNAME | AI_DNS_ONLY;
-    if (getaddrinfo( buffer, NULL, &hints, &res ) != 0)
-        res = NULL;
-    else if (res->ai_canonname && stricmp( res->ai_canonname, "localhost" ) != 0)
-        name = res->ai_canonname;
-    dot = strchr( name, '.' );
-    if (dot) *dot++ = 0;
-    else dot = name + strlen(name);
-    SetComputerNameExA( ComputerNamePhysicalDnsDomain, dot );
-    SetComputerNameExA( ComputerNamePhysicalDnsHostname, name );
-    if (res) freeaddrinfo( res );
+    env_len = GetEnvironmentVariableA( "WINE_COMPUTERNAME", buffer, sizeof(buffer) );
+    if (env_len && env_len < sizeof(buffer))
+    {
+        dot = strchr( name, '.' );
+        if (dot) *dot++ = 0;
+        else dot = (char *)"local";
+        SetComputerNameExA( ComputerNamePhysicalDnsDomain, dot );
+        SetComputerNameExA( ComputerNamePhysicalDnsHostname, name );
+    }
+    else
+    {
+        if (gethostname( buffer, sizeof(buffer) )) return;
+        hints.ai_flags = AI_CANONNAME | AI_DNS_ONLY;
+        if (getaddrinfo( buffer, NULL, &hints, &res ) != 0)
+            res = NULL;
+        else if (res->ai_canonname && stricmp( res->ai_canonname, "localhost" ) != 0)
+            name = res->ai_canonname;
+        dot = strchr( name, '.' );
+        if (dot) *dot++ = 0;
+        else dot = name + strlen(name);
+        SetComputerNameExA( ComputerNamePhysicalDnsDomain, dot );
+        SetComputerNameExA( ComputerNamePhysicalDnsHostname, name );
+        if (res) freeaddrinfo( res );
+    }
 
     if (RegOpenKeyW( HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Control\\ComputerName", &key ))
         return;
