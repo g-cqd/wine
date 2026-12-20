@@ -999,6 +999,9 @@ void fill_vm_counters( VM_COUNTERS_EX *pvmi, int unix_pid )
 #if defined(MACH_TASK_BASIC_INFO)
     struct mach_task_basic_info info;
     mach_msg_type_number_t infoCount;
+#ifdef TASK_VM_INFO
+    task_vm_info_data_t vm_info;
+#endif
 
     if (unix_pid != -1) return; /* FIXME: Retrieve information for other processes. */
 
@@ -1010,6 +1013,17 @@ void fill_vm_counters( VM_COUNTERS_EX *pvmi, int unix_pid )
         pvmi->WorkingSetSize = info.resident_size;
         pvmi->PeakWorkingSetSize = info.resident_size_max;
     }
+#ifdef TASK_VM_INFO
+    /* The commit charge is memory the process is charged for, not address space. The footprint
+     * is what the kernel charges the task (dirty and compressed pages), the counterpart of the
+     * RssAnon + VmSwap sum used on Linux. */
+    infoCount = TASK_VM_INFO_COUNT;
+    if (task_info( mach_task_self(), TASK_VM_INFO, (task_info_t)&vm_info, &infoCount ) == KERN_SUCCESS)
+    {
+        pvmi->PagefileUsage = vm_info.phys_footprint;
+        pvmi->PeakPagefileUsage = pvmi->PagefileUsage;
+    }
+#endif
 #endif
 }
 
