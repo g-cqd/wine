@@ -843,8 +843,23 @@ static struct futex_queue *get_futex_queue( const void *addr )
 
 static void spin_lock( LONG *lock )
 {
+    unsigned int spins = 1024, short_waits = 8;
+    LARGE_INTEGER delay;
+
+    /* A low-priority thread may be descheduled with this address queue
+     * locked. Spinning on every core can starve it and freeze streaming.
+     * After a short spin sleep 50 us eight times, then 1 ms per retry.
+     * Do not use a wait that itself needs the address queue lock. */
     while (InterlockedCompareExchange( lock, -1, 0 ))
-        YieldProcessor();
+    {
+        if (spins) { --spins; YieldProcessor(); }
+        else
+        {
+            delay.QuadPart = short_waits ? -500 : -10000;
+            if (short_waits) --short_waits;
+            NtDelayExecution( FALSE, &delay );
+        }
+    }
 }
 
 static void spin_unlock( LONG *lock )
