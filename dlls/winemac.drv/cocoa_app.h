@@ -143,7 +143,6 @@ enum {
 
     - (WineWindow*) frontWineWindow;
     - (BOOL) isAnyWineWindowVisible;
-    - (WineWindow*) rawMouseTargetWindow;
     - (WineWindow*) scaledFullScreenWindow;
     - (void) adjustWindowLevels;
     - (void) prepareToMiniaturize;

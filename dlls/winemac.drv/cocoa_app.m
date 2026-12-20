@@ -2707,13 +2707,10 @@ static NSString* WineLocalizedString(unsigned int stringID)
             CGPoint point = NSPointToCGPoint([self flippedMouseLocation:mouseLocation]);
             if (self.clippingCursor)
                 [clipCursorHandler clipCursorLocation:&point];
-            point = cgpoint_win_from_mac(point);
-            macdrv_event* event = macdrv_create_event(MOUSE_MOVED_ABSOLUTE, lastTargetWindow);
-            event->mouse_moved.x = floor(point.x);
-            event->mouse_moved.y = floor(point.y);
-            event->mouse_moved.time_ms = [self ticksForEventTime:[[NSProcessInfo processInfo] systemUptime]];
-            [lastTargetWindow.queue postEvent:event];
-            macdrv_release_event(event);
+            point = [lastTargetWindow winePointFromScreenPoint:point];
+            macdrv_send_mouse_input(macdrv_get_window_hwnd(lastTargetWindow), MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                                    floor(point.x), floor(point.y), 0,
+                                    [self ticksForEventTime:[[NSProcessInfo processInfo] systemUptime]], NULL);
         }
         [self updateCursor:lastTargetWindow != nil];
         [self updateCursorLocationAssistance];
