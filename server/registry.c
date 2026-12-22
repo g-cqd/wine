@@ -125,7 +125,7 @@ struct key_value
 static struct key *root_key;
 
 static const timeout_t ticks_1601_to_1970 = (timeout_t)86400 * (369 * 365 + 89) * TICKS_PER_SEC;
-static const timeout_t save_period = 30 * -TICKS_PER_SEC;  /* delay between periodic saves */
+static const timeout_t save_period = (timeout_t)300 * -TICKS_PER_SEC;  /* delay between periodic saves (reduced ExT2 stalls during gameplay) */
 static struct timeout_user *save_timeout_user;  /* saving timer */
 static enum prefix_type { PREFIX_UNKNOWN, PREFIX_32BIT, PREFIX_64BIT } prefix_type;
 

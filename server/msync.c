@@ -577,11 +577,16 @@ static inline mach_msg_return_t signal_all( unsigned int shm_idx, int *shm )
 {
     static mach_msg_header_t send_header;
     struct msync_shm *obj = (struct msync_shm *)shm;
+    unsigned int waiters = __atomic_load_n( (unsigned int *)&obj->multiple_waiters, __ATOMIC_SEQ_CST );
     int is_event = obj->msync_type != MSYNC_SEMAPHORE && obj->msync_type != MSYNC_MUTEX;
 
-    __ulock_wake( (is_event ? UL_COMPARE_AND_WAIT64_SHARED : UL_COMPARE_AND_WAIT_SHARED) | ULF_WAKE_ALL,
-                  (void *)shm, 0 );
-    if (!__atomic_load_n( &obj->multiple_waiters, __ATOMIC_SEQ_CST ))
+    if (!waiters)
+        return MACH_MSG_SUCCESS;
+
+    if (waiters & 0xFFFF0000u)
+        __ulock_wake( (is_event ? UL_COMPARE_AND_WAIT64_SHARED : UL_COMPARE_AND_WAIT_SHARED) | ULF_WAKE_ALL,
+                      (void *)shm, 0 );
+    if (!(waiters & 0x0000FFFFu))
         return MACH_MSG_SUCCESS;
 
     send_header.msgh_bits = MACH_MSGH_BITS_REMOTE(MACH_MSG_TYPE_COPY_SEND);
@@ -1178,7 +1183,7 @@ static void abandon_mutex( struct msync *msync, thread_id_t tid )
     {
         if (debug_level)
             fprintf( stderr, "msync_abandon_mutexes() idx=%d\n", msync->shm_idx );
-        mutex->tid = ~0;
+        __atomic_store_n( &mutex->tid, ~0, __ATOMIC_SEQ_CST );
         mutex->count = 0;
         signal_all ( msync->shm_idx, (int *)mutex );
     }

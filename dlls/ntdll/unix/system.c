@@ -3227,6 +3227,7 @@ static void get_timezone_info( RTL_DYNAMIC_TIME_ZONE_INFORMATION *tzi )
 {
     static RTL_DYNAMIC_TIME_ZONE_INFORMATION cached_tzi;
     static int current_year = -1, current_bias = 65535;
+    static time_t last_check = -1;
     RTL_DYNAMIC_TIME_ZONE_INFORMATION reg_tzi;
     struct tm *tm, tm1, tm2;
     time_t year_start, year_end, tmp, dlt = 0, std = 0;
@@ -3236,6 +3237,14 @@ static void get_timezone_info( RTL_DYNAMIC_TIME_ZONE_INFORMATION *tzi )
     mutex_lock( &timezone_mutex );
 
     year_start = time(NULL);
+    if (current_year != -1 && last_check >= 0 && year_start >= last_check && year_start - last_check < 60)
+    {
+        *tzi = cached_tzi;
+        mutex_unlock( &timezone_mutex );
+        return;
+    }
+    last_check = year_start;
+
     tm = gmtime(&year_start);
     bias = (LONG)(mktime(tm) - year_start) / 60;
 
