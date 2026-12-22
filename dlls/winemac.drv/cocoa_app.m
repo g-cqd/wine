@@ -741,7 +741,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
         {
             WineWindow* key = (WineWindow*)[NSApp keyWindow];
 
-            if ([key isKindOfClass:[WineWindow class]] && [key isInAutoFullScreen])
+            if ([key isKindOfClass:[WineWindow class]] &&
+                ([key isInAutoFullScreen] || !([key styleMask] & NSWindowStyleMaskTitled)))
             {
                 options = (current & ~(NSApplicationPresentationAutoHideDock | NSApplicationPresentationAutoHideMenuBar)) |
                           NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;

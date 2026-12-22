@@ -110,6 +110,32 @@ static NSScreen* screen_covered_by_rect(NSRect rect, NSArray* screens)
 }
 
 
+/* True when a borderless window covers a screen's full usable area below the
+   camera notch / menu bar (within 2 pt rounding), including the bottom edge.
+   Titled windows are excluded by callers so normal maximized apps keep the Dock. */
+static NSScreen* screen_covered_for_fullscreen(NSRect rect, NSArray* screens)
+{
+    for (NSScreen* screen in screens)
+    {
+        NSRect frame = [screen frame];
+        if (NSContainsRect(rect, frame))
+            return screen;
+        CGFloat topInset = 0;
+        if (@available(macOS 12.0, *))
+            topInset = [screen safeAreaInsets].top;
+        if (topInset > 0)
+        {
+            NSRect belowNotch = frame;
+            belowNotch.size.height -= topInset;
+            if (NSContainsRect(NSInsetRect(rect, -2, -2), belowNotch) &&
+                NSMinY(rect) <= NSMinY(frame) + 2)
+                return screen;
+        }
+    }
+    return nil;
+}
+
+
 /* We rely on the supposedly device-dependent modifier flags to distinguish the
    keys on the left side of the keyboard from those on the right.  Some event
    sources don't set those device-depdendent flags.  If we see a device-independent
@@ -1650,6 +1676,8 @@ static NSString* metal_layer_filter(BOOL mode)
                 [self makeFirstResponder:[self contentView]];
 
             [self adjustFullScreenBehavior:[self collectionBehavior]];
+            [self updateFullscreen];
+            [[WineApplicationController sharedController] updateFullscreenPresentation:[NSApp isActive]];
 
             if ([[self title] length] == 0 && [title length] > 0)
                 [self setTitle:title];
@@ -2385,13 +2413,21 @@ static NSString* metal_layer_filter(BOOL mode)
            and menu bar hidden over the desktop. */
         if ([self willEnterNativeFullScreen])
             return NO;
-        return screen && fullscreen && ![self isShaped] && screen_covered_by_rect(contentRect, @[screen]);
+        if (!screen || [self isShaped])
+            return NO;
+        if (fullscreen && screen_covered_by_rect(contentRect, @[screen]))
+            return YES;
+        return !([self styleMask] & NSWindowStyleMaskTitled) &&
+               screen_covered_for_fullscreen(contentRect, @[screen]) != nil;
     }
 
     - (void) updateFullscreen
     {
         NSRect contentRect = [self contentRectForFrameRect:self.wine_fractionalFrame];
-        BOOL nowFullscreen = !([self styleMask] & NSWindowStyleMaskFullScreen) && screen_covered_by_rect(contentRect, [NSScreen screens]);
+        BOOL borderless = !([self styleMask] & NSWindowStyleMaskTitled);
+        BOOL nowFullscreen = !([self styleMask] & NSWindowStyleMaskFullScreen) &&
+                             (screen_covered_by_rect(contentRect, [NSScreen screens]) ||
+                              (borderless && screen_covered_for_fullscreen(contentRect, [NSScreen screens])));
 
         if (nowFullscreen != fullscreen)
         {
@@ -3849,7 +3885,7 @@ static NSString* metal_layer_filter(BOOL mode)
     - (NSApplicationPresentationOptions) window:(NSWindow*)window
                  willUseFullScreenPresentationOptions:(NSApplicationPresentationOptions)proposedOptions
     {
-        if (wantsNativeFullScreen)
+        if (wantsNativeFullScreen || !([window styleMask] & NSWindowStyleMaskTitled))
         {
             proposedOptions &= ~(NSApplicationPresentationAutoHideDock | NSApplicationPresentationAutoHideMenuBar);
             proposedOptions |= NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
